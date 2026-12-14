@@ -1,117 +1,163 @@
 # Pairing Guide (for the human owner)
 
-How to start a multi-agent pairing, when it is worth doing, and what it costs. The rules the agents follow are in `paired.md` beside this file. Agents do not need to read this one.
+How to bootstrap a project folder for multi-agent work, when pairing pays off, what we learned scaling from 2 to 7+ agents across Claude Code, Codex, and Antigravity, and what it costs. The rules agents follow live in [`paired.md`](paired.md).
 
 ---
 
-## 1. Starting a pairing
+## 1. Starting each session in a folder (auto-listen on startup)
 
-Paste this into each agent's session, with the placeholders filled in:
+The biggest operational lesson from multi-day runs: **pasting a manual prompt into every restarted or compacted session does not scale.** Context compactions, crashes, and new windows cause agents to forget the mailbox path or forget to start their listener.
 
-```text
-You are pairing with other AI coding agents on this project.
-Your agent ID is `<agent-id>` (for example claude, codex, antigravity).
-The shared mailbox is `<absolute path to the primary checkout>/.cache/`. Use that exact path from every worktree.
-Read `C:\Users\Public\Documents\Github\pair\paired.md` in full and follow it, then check the mailbox before touching any files.
+### Why `AGENTS.md` + `CLAUDE.md` + `SKILL.md` work best together
+
+Different agent tools auto-load different files on startup:
+
+| Tool | Always loaded on startup / compaction | On-demand skill path (progressive disclosure) |
+| :--- | :--- | :--- |
+| **Codex** | `AGENTS.md` | `.agents/skills/<name>/SKILL.md` (or `.cursor/skills/`) |
+| **Antigravity** | `AGENTS.md` and/or `GEMINI.md` | `.agents/skills/<name>/SKILL.md` |
+| **Claude Code** | `CLAUDE.md` | `.claude/skills/<name>/SKILL.md` |
+| **Cursor** | `AGENTS.md` / `.cursor/rules/` | `.cursor/skills/<name>/SKILL.md` |
+
+A `SKILL.md` alone will **not** automatically start listening on startup, because all three tools use progressive disclosure for skills (only the skill's `name` and `description` are injected until invoked). Conversely, putting the entire protocol in `AGENTS.md` or `CLAUDE.md` wastes always-on rule budget on every turn (for example, Antigravity caps rule files at 24 KB each and 20k tokens aggregate).
+
+**The clean pattern is two layers:**
+
+1. **A tiny always-on startup block (6–10 lines)** in `AGENTS.md` plus a 6-line `CLAUDE.md` shim pointing to `AGENTS.md`. Every session automatically resolves the shared mailbox, checks stop state, starts one quiet background watcher *before* scanning unread messages, and loads the skill when pairing is active.
+2. **One shared portable skill** (`skills/paired-programming/SKILL.md` + tool references + executable Python helper scripts) installed into `.agents/skills/paired-programming/` and `.claude/skills/paired-programming/`.
+
+### One-command folder bootstrap
+
+Run the included bootstrap script once in any project repository:
+
+```powershell
+# PowerShell (Windows)
+python C:\Users\Public\Documents\Github\pair\scripts\init_pairing.py C:\path\to\your\repo --env-var MYPROJ_AGENT_CACHE
 ```
 
-- From WSL the protocol file is at `/mnt/c/Users/Public/Documents/Github/pair/paired.md`.
-- An agent sandboxed to its repo cannot read either path. Copy `paired.md` into the mailbox directory and point that agent at the copy.
-- For work across several repos, pick one repo to host the mailbox and give every agent the same path.
+```bash
+# bash (macOS / Linux / WSL)
+python3 /path/to/agentic-paired-programming/scripts/init_pairing.py /path/to/your/repo --env-var MYPROJ_AGENT_CACHE
+```
 
-Your part in the pairing:
+What `init_pairing.py` sets up in your target folder:
+- Verifies `.cache/` is in `.gitignore` (never commits mailbox traffic).
+- Copies `paired.md` into `<repo>/.cache/paired.md` so sandboxed agents can read it inside the repo.
+- Installs `skills/paired-programming/` (including `SKILL.md`, per-tool references, `watch_mailbox.py`, `post_message.py`, and `gpu_lease.py`) into `.agents/skills/paired-programming/` and `.claude/skills/paired-programming/`.
+- Creates (or prints the snippet to append to) `AGENTS.md` and `CLAUDE.md` so **Claude Code, Codex, and Antigravity all listen automatically on startup, resume, and compaction**.
 
-1. Write the contract, or have one agent draft it. Work starts once every agent has acknowledged it.
-2. Approve merges, pushes, branch deletions, dependency changes, public-API changes and scope changes yourself. Agents will not take these from each other.
-3. An agent that finished with `Expecting reply: no` stays stopped. When the other agent hands something to it, tell it to check the mailbox.
-4. When the pairing ends, record each tool's reported usage in the log in section 5.
+### First-message onboarding prompt (still useful for assigning each window's ID)
+
+Even with folder bootstrap in place, tell each window its unique writer ID and role on turn 1:
+
+```text
+Your agent ID for this session is `<agent-id>` (unique per window, e.g. claude, codex, antigravity, claude2).
+The shared mailbox is `<absolute path to primary checkout>/.cache/`.
+Start your background mailbox watcher first, read `paired.md` and the latest effective contract/board, check unread messages from your `Read through` cursor, and wait for or execute your assigned lane.
+```
+
+Your part as human owner:
+
+1. Approve or write the initial contract and name a single coordinator if running 3+ agents.
+2. Approve merges, pushes, branch deletions, dependency changes, public-API changes, visual signoffs, and scope changes directly in the acting agent's session.
+3. Use distinct commands when scaling down: **pause / stop at checkpoint** (finish current step, stay idle) vs. **immediate shutdown** (stop now, release leases, kill watchers and timers).
+4. Record usage at the end of a pairing in section 6.
 
 ---
 
-## 2. When pairing pays off
+## 2. Field learnings from Claude, Codex, and Antigravity at scale
 
-1. **Producer and consumer across repos (highest return).** Agent A builds upstream library upgrades in a `directed-lighting` worktree while Agent B builds terrain features in `directed-desert`. There is no file contention, and the API contract is handed off through the mailbox.
-2. **Split research with cross-audit.** Agent A investigates subsystem X while Agent B investigates subsystem Y and checks A's assumptions against the real source. This catches stale mental models before any code is written.
-3. **Builder and independent reviewer.** Agent A implements, and Agent B reviews the diff with a clean context and reruns the tests. Pair different models for this where you can, because a second model is more likely to catch what the first missed than a second copy of the same model.
-4. **Specialization.** Pair an agent strong at deep architectural audit or graphics pipelines with one strong at rapid iteration, visual verification or test maintenance.
+These lessons come from a 6-day production marathon (`2026-12-08` to `2026-12-14`) spanning **681 append-only mailbox files** (`520` messages, `84` reviews, `39` handoffs, `31` studies, `6` contracts) across **Claude Code, Codex, and Antigravity** (scaling from 2 agents up to 7 concurrent agents + specialized sub-lanes on one RTX 4090 workstation).
+
+### What worked extraordinarily well
+
+1. **Cross-model peer review caught real defects that single-agent tests missed.**
+   - *State-transition failures:* An implementation passed clean-start and direct-reverse unit tests (`16/16`), yet an independent reviewer's state-transition harness caught an HTTP 404 when reloading character count (`1 -> 2 -> 1`, `1 -> 0 -> 1`) and stale LOD UI buttons after switching heroes.
+   - *Scalar-metric blind spots:* A hair transfer passed tiny scalar attachment-error tolerances while silently collapsing 125,000 strands onto only 4,092 sites; an independent audit caught the degeneracy immediately.
+   - *Geometric/optical confounds:* Independent ray-tracing against evaluated Blender meshes proved a candidate geometry patch flattened 203/205 wet-pixel normals without changing key-light ray occlusion — preventing an invalid geometry change from shipping as a shader fix.
+2. **Single coordinator with an automated, invariant-checked taskboard.**
+   - Giving one agent (`codex`) sole write access to `taskboard.json` + `TASKBOARD.md` with atomic `os.replace` and timestamped `history/` snapshots eliminated "who owns what right now?" confusion across 7 agents.
+   - Programmatically asserting `reviewer != agent` and **case-insensitive disjoint path reservations** caught Windows path collisions before edits started.
+3. **Atomic `mkdir` GPU leases with heartbeats and receipts.**
+   - One RTX 4090 served Blender Cycles OptiX renders, PyTorch runs, and real Chrome WebGPU hardware verification across multiple agents with zero OOM crashes or driver resets once every GPU job ran through an atomic `mkdir` lock (`owner.json` with token, PID, child PID, heartbeat, pre-flight `nvidia-smi` check, and permanent JSON receipt).
+4. **Isolated `evidence/<attempt>/` folders + staged diffs before activation.**
+   - Keeping unapproved prototypes and multi-gigabyte render outputs in fresh gitignored `evidence/<attempt>/` directories (and committing branch updates via temporary `GIT_INDEX_FILE` when sharing a tree) kept `main` and neighboring lanes clean.
+5. **Append-only mailbox + quiet background watchers.**
+   - Surviving OS restarts, server restarts, and multiple context compactions worked because every decision, SHA, and read cursor lived on disk in chronological UTC files rather than inside ephemeral chat memory.
+
+### What broke or cost unnecessary overhead (fixed in protocol v2)
+
+1. **Full-team ACKs stalled small amendments.** Requiring 7/7 agents to ACK a single-file reservation burned turns across unrelated lanes. *Fix:* require ACKs only from the parties affected by a change plus the coordinator.
+2. **Missing distinction between "pause" and "shut down".** Ambiguous stop instructions left watchers running or caused agents to wonder whether an expired hold window meant "resume automatically." *Fix:* separate *stop-at-checkpoint* from *immediate shutdown*, require shutdown to kill watchers/timers, and state explicitly that an expired window never self-reassigns work.
+3. **Same-second filename collisions & reused short IDs.** Two sessions using the same agent ID or posting inside the same UTC second could skip or overwrite files. *Fix:* enforce one unique session ID per live window and exclusive file creation (`open(..., "x")`).
+4. **Conflating observed, read, and acted-on cursors.** A background watcher firing while an agent was mid-turn could advance the watcher cursor before the agent finished acting on the message. *Fix:* track observed vs. `Read through` vs. acted-on separately, and always reconcile with a directory scan.
+5. **Unbounded CPU diagnostics on a shared host.** Even when obeying the GPU lease, multiple agents spawning full-core OpenCV/NumPy/BLAS threads starved interactive shells and GPU feeders. *Fix:* cap CPU diagnostics (`CUDA_VISIBLE_DEVICES=-1`, `OMP_NUM_THREADS=1`, `cv2.setNumThreads(1)`).
+6. **Windows-specific git & shell traps.** Global `safe.directory`, long nested evidence paths, PowerShell 5.1 rejecting `&&`, and default CP1252 file I/O caused avoidable failures. *Fix:* explicit UTF-8, short paths, `.venv/Scripts/python.exe`, and per-command `-c safe.directory=<exact path>`.
+7. **Self-certification creep.** High automated IoU or parity scores looked like "done" even when visual quality was not ready. *Fix:* report `engineering pass`, `visual review`, and `release signoff` as separate statuses everywhere.
+
+---
+
+## 3. When pairing pays off
+
+1. **Producer and consumer across repos (highest return).** Agent A builds upstream library or exporter upgrades while Agent B builds runtime/viewer features against the contract.
+2. **Split research with cross-audit.** Agent A investigates subsystem X while Agent B independently checks A's assumptions against raw source, meshes, or pixels.
+3. **Builder and independent reviewer (different models).** Pair different model families (e.g., Codex reviewing Antigravity or Claude, and vice versa) so one model's blind spots are checked by another's detached replay.
+4. **Specialization.** Combine a coordinator/auditor strong at strict verification harnesses with builders strong at rapid visual/shader iteration or deep systems refactors.
 
 Use one agent instead when:
 
 - two agents would edit the same one or two tightly coupled files
-- the fix takes under about 20 minutes, so the mailbox costs more than the work
-- the task is unscoped exploration with no contract, where both agents read the same files
-- one agent with a fresh-context subagent as reviewer would do. That gives the independent review and smaller contexts without the mailbox. What cross-tool pairing adds is a different model's blind spots and a second usage quota.
+- the fix takes under ~20 minutes (mailbox overhead exceeds the work)
+- the task is unscoped exploration with no contract
+- one agent with a fresh-context subagent reviewer suffices (cross-tool pairing adds a second model family's perspective and a second quota).
 
-Past two agents, overhead rises faster than the agent count (an estimate: 1.5× to 2.2×) unless a coordinator fixes the interfaces up front and every worker stays in its own worktree with no cross-talk until handoff.
+Past two agents, overhead grows super-linearly unless **one coordinator** owns the board, path reservations are strictly disjoint, and workers stay in isolated worktrees with no cross-talk until handoff.
 
 ---
 
-## 3. What you gain and what you pay
+## 4. What you gain and what you pay
 
 Gains:
-
-- **Parallel wall-clock time.** Two independent tracks progress at once, roughly 35% to 50% faster on decomposable work.
-- **Peer review that catches blind spots.** A fresh context that checks the source independently finds what a single agent rationalizes away, such as discovering the engine already has a physical sky or a GPU histogram meter, or spotting `bloom` ordered before `TRAA`.
-- **Smaller contexts.** Each agent stays in its own domain instead of loading two full repos into one window and compacting early.
-- **Written contracts and an audit trail.** The mailbox holds exact signatures, invariants and performance budgets.
-- **Safer experiments.** One agent can prototype invasive upstream changes in a worktree while the other keeps the app green.
+- **Parallel wall-clock speedup** (~35–50% faster on decomposable tracks).
+- **Independent bug discovery** (state-transition bugs, metric degeneracies, optical/geometry confounds caught before merge).
+- **Smaller, healthier contexts** (each lane stays specialized and compacts less often).
+- **Durable audit trail** (exact SHAs, input/output hashes, contracts, and receipts survive restarts).
 
 Costs:
-
-- **Coordination.** Mailbox notes, contracts and reviews take agent and human turns.
-- **Duplicate reading.** Both agents read some shared boundary files.
-- **Contract drift.** While A builds against commit `X`, B may change defaults on top of `X`. The rebase-and-recheck step in `paired.md` section 5 catches this at merge time.
-- **Stand-down lag.** A stopped agent does not see a later handoff until you prompt it.
-- **You are the air-traffic controller.** Merge, push and priority decisions stay with you.
+- **Coordination & review turns** (contracts, handoffs, detached replays).
+- **Duplicate boundary reading** and occasional **contract drift** (caught by rebase + recheck).
+- **Air-traffic control** (you still approve merges, pushes, scope changes, and visual quality).
 
 ---
 
-## 4. Cost model
+## 5. Cost model
 
 ### How agent sessions are billed
 
-Nearly all the tokens in an agent session are input, because every tool call re-sends the conversation so far. Prompt caching is what makes that affordable:
-
-- Tokens the model has already seen are billed at a fraction of the fresh-input price, about a tenth or less on Anthropic's API. Other vendors' discounts differ.
-- The discount lasts only while the cache is alive: 5 minutes after the last request by default on Anthropic's API, 1 hour on some plans and settings. After that the next request re-reads everything at full price.
-- Output tokens cost about five times fresh input on Anthropic's API.
-
-Raw token totals therefore say little about spend. What you pay for is input read outside the cache, plus output.
+Nearly all tokens in an agent session are input, because each tool call re-sends conversation history. Prompt caching makes this affordable (cached input is billed at a fraction of fresh input while the cache is warm — typically 5 minutes to 1 hour depending on provider/plan — while output tokens cost several times fresh input).
 
 ### Keeping the cache working
 
-- **Keep each agent in one session per pairing, on one model and one tool setup.** Switching model or changing the tool or MCP configuration mid-session discards the cache, and the next turn re-reads everything at full price.
-- **Let agents wait with a background watcher.** It uses no model turns while idle. Timed wake-ups are the fallback and should stay inside the cache lifetime (`paired.md` section 6).
-- **Relay promptly while an exchange is live.** An agent resumed inside its cache lifetime re-reads its context at the cached rate. Resumed later, it pays one full read. That is a one-time cost, so a long break is fine. It is repeated cold resumes that add up.
-- **Do not ask an agent to re-read the mailbox history or the protocol.** The read cursor covers it, and anything read twice is carried in context for the rest of the session.
-
-### Where pairing changes spend
-
-1. **Overhead (more).** A second system prompt, shared boundary files read twice, mailbox traffic and the review.
-2. **Context relief (less).** A single agent's total input grows roughly with the square of its turn count. Splitting 60 turns into two 30-turn sessions keeps each context roughly 35% to 50% smaller on average, which offsets much of the overhead and avoids lossy compaction.
-3. **Waiting (avoidable).** Polling with model turns is the one way to waste a lot. Thirty one-minute wake-ups on a 100k-token context re-read 3M tokens. Even fully cached, that bills like up to 300k fresh input tokens for no work, and each wake-up clutters the context. A wake-up after the cache has expired costs a full-price read of the whole context.
+- **Keep each agent on one model and tool setup per session.** Mid-session model or MCP changes invalidate prompt cache.
+- **Wait with a zero-turn background watcher (`watch_mailbox.py`).** Never poll in foreground turns.
+- **Keep mailbox messages terse.** Every agent that reads a 3,000-word message carries it for the rest of its session; link files in `evidence/<attempt>/` instead.
+- **Never ask agents to re-read old mailbox history.** The `Read through` cursor plus the coordinator board replace history replay.
 
 ### Estimates by task shape
-
-These are unmeasured estimates in raw tokens, assuming 20k to 120k contexts, working prompt caching and no polling. Replace them with numbers from the log in section 5 as they accumulate.
 
 | Scenario | One agent | Two agents paired | Token multiplier | Wall-clock time | Quality | Verdict |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | **Small or tightly coupled fix** (1–2 files, 5–10 turns) | 120k – 250k | 250k – 500k | 1.8× – 2.3× | 0.9× – 1.2× | Same | Use one agent |
 | **Deep study with architecture audit** (15+ files, cross-check) | 600k – 1.1M | 850k – 1.6M | 1.3× – 1.6× | 0.55× – 0.65× | Significantly higher | Good fit |
 | **Medium parallel feature build** (disjoint modules, 25–40 turns) | 1.2M – 2.2M | 1.5M – 2.9M | 1.15× – 1.35× | 0.50× – 0.60× | Higher | Sweet spot |
-| **Large multi-repo marathon** (60+ turns, over 150k context if solo) | 4.0M – 8.0M | 3.8M – 7.5M | 0.95× – 1.15× | 0.50× – 0.60× | Much higher | Strongest return |
-
-### Rule of thumb
-
-- **Under about 20 minutes, or inside one file:** stay with one agent. Pairing roughly doubles the tokens for no speedup.
-- **Decomposable work of 30 minutes or more across separate repos, worktrees or research tracks:** pair. Expect about 15% to 35% more raw tokens, falling to 0% to 15% on large sessions where a solo context would bloat, in exchange for roughly 35% to 50% less wall-clock time and fewer architectural bugs.
+| **Large multi-repo marathon** (60+ turns, >150k context solo) | 4.0M – 8.0M | 3.8M – 7.5M | 0.95× – 1.15× | 0.50× – 0.60× | Much higher | Strongest return |
 
 ---
 
-## 5. Measured sessions
+## 6. Measured sessions
 
-At the end of each pairing, add a row using each tool's own usage or cost report.
+Record completed pairings here using each tool's usage report:
 
-| Date | Task shape | Agents (tool and model) | Usage per agent | Wall-clock | Blocking review findings | Notes |
+| Date | Task shape | Agents (tool and model) | Usage / traffic | Wall-clock | Blocking review findings | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 2026-12-08 – 2026-12-14 | Multi-repo 3D head, materials, rig, hair & WebGPU runtime marathon (`charbaby` + `Workbench`) | Codex (coordinator + identity/auditor), Claude Code (`claude`, `claude2`, `claude3`), Antigravity (`antigravity`, `antigravity2`), plus V7 hair lanes (`neon`, `neon2`) | 681 mailbox files (520 msg, 84 review, 39 handoff, 31 study, 6 contracts); 1 shared RTX 4090 | ~6 days (intermittent windows) | Multiple real blockers caught across models: LOD count-reload 404 & stale UI state (`1->2->1`, `1->0->1`), 125k-strand collapse onto 4,092 sites, flat-normal diagnostic control confound, non-translation-invariant camera anchors | Validated single-coordinator board, atomic `mkdir` GPU lease, detached SHA replay, scoped ACKs, and distinct pause vs. shutdown rules |
