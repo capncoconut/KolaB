@@ -23,6 +23,10 @@ Skills (`SKILL.md`) use progressive disclosure — agents only read them when tr
 1. **Always-on 8-line startup block** in `AGENTS.md` (auto-loaded by Codex, Antigravity, Cursor) + a 6-line `CLAUDE.md` shim (auto-loaded by Claude Code) telling the agent to start one quiet watcher *before* scanning unread messages.
 2. **On-demand `paired-programming` skill** (`SKILL.md` + scripts) holding the full workflow and executable helpers without bloating every turn's rule budget.
 
+## Why plain files + scripts instead of an MCP?
+
+For 2–8 agents on one workstation—or across a **Tailscale** network via SSH into a shared host folder—plain files + `SKILL.md` + tiny Python helpers beat a local MCP server on **token cost** (zero always-on MCP tool-schema tax on every turn, zero-turn background watching, stable prompt caches) and **setup effort** (works identically across Claude Code, Codex, Antigravity, and Cursor with no daemon to manage), while matching MCP on end-to-end wall-clock speed. See the full head-to-head comparison and Tailscale/SSH notes in [`pairing-guide.md`](pairing-guide.md) (section 6).
+
 ## Quick start (bootstrap any repo folder)
 
 1. Run the bootstrapper against your project repository:

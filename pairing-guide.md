@@ -61,7 +61,7 @@ Your part as human owner:
 1. Approve or write the initial contract and name a single coordinator if running 3+ agents.
 2. Approve merges, pushes, branch deletions, dependency changes, public-API changes, visual signoffs, and scope changes directly in the acting agent's session.
 3. Use distinct commands when scaling down: **pause / stop at checkpoint** (finish current step, stay idle) vs. **immediate shutdown** (stop now, release leases, kill watchers and timers).
-4. Record usage at the end of a pairing in section 6.
+4. Record usage at the end of a pairing in section 7.
 
 ---
 
@@ -154,7 +154,46 @@ Nearly all tokens in an agent session are input, because each tool call re-sends
 
 ---
 
-## 6. Measured sessions
+## 6. Files + Scripts vs. MCP (same machine and Tailscale / SSH)
+
+A common question is whether replacing the Markdown mailbox and helper scripts with an MCP server is faster or uses fewer tokens. For **2–8 agents on one workstation**—and for **agents on a Tailscale network SSHing into one host folder**—plain files + `SKILL.md` + tiny CLI scripts win on token efficiency, setup effort, and cross-tool reliability, while tying on real-world wall-clock speed.
+
+### Head-to-head: same machine
+
+| Dimension | File Mailbox + `SKILL.md` + Scripts | Local MCP Server | Winner |
+| :--- | :--- | :--- | :--- |
+| **Always-on token tax** | ~150 tokens (`AGENTS.md` startup block); `SKILL.md` loads on demand | ~1,500–4,000+ tokens of tool JSON schemas injected on **every turn** of **every agent** | **Files + Scripts** |
+| **Idle waiting tokens** | **0 tokens** (OS background `watch_mailbox.py` wakes only on new files) | Usually requires polling turns unless every client supports push notifications cleanly | **Files + Scripts** |
+| **Prompt cache stability** | Very high (toolset stays constant across the session) | Adding/restarting an MCP toolset mid-session can invalidate prompt cache | **Files + Scripts** |
+| **Per-call latency** | ~60–150 ms (Python startup on Windows; ~20–40 ms on Linux/macOS) | ~5–20 ms (persistent local process) | **MCP** (negligible) |
+| **End-to-end wall-clock speed** | Dominated by LLM turns (5–30s) and builds/renders (minutes) | Effectively identical (<0.5% difference overall) | **Tie** |
+| **Cross-tool portability** | Works identically in Claude Code, Codex, Antigravity, and Cursor | Different config formats, sandbox rules, and push support per client | **Files + Scripts** |
+| **Crash / compaction survival** | Plain files on disk; human-readable; zero daemon lifecycle | Requires a live server; harder to inspect mid-crash unless file/SQLite-backed | **Files + Scripts** |
+
+**Why files + scripts save tokens:** An MCP server with 8–12 tools pays its full schema cost on *every* coding turn, even when the agent does not touch the mailbox for 40 turns. The one token advantage of an MCP—returning filtered unread payloads instead of full directories—is already achieved by a local CLI script (`watch_mailbox.py --once` / `post_message.py`) with **zero schema tax**.
+
+### Across a Tailscale network (SSH into a shared folder)
+
+The same efficiency advantage holds across machines on a **Tailscale** tailnet with almost zero extra setup:
+
+- **Best pattern — SSH / Remote-SSH / tmux into the host folder:** Remote agents SSH over Tailscale into the machine holding the primary checkout (e.g., your GPU workstation) and run in that folder (or its worktrees). Every agent shares the host's native filesystem, so atomic `mkdir` leases, exclusive file creation (`open(..., "x")`), `os.replace`, and `watch_mailbox.py` all keep full OS-level atomicity with **0 MCP server setup and 0 schema tax**. Adding 1–30 ms of WireGuard SSH RTT is invisible next to LLM turns.
+- **Alternative — remote CLI invocations over SSH:** If an agent runs locally on Machine B while the mailbox lives on Machine A, wrapping `watch_mailbox.py` and `post_message.py` with `ssh <tailscale-host> "python ..."` still avoids running and configuring an MCP server across every client.
+- **If using a network mount (SMB / NFS / SSHFS) instead of SSH:**
+  - Prefer `watch_mailbox.py` polling (default 2s) over OS filesystem-event watchers, since `inotify` / `ReadDirectoryChangesW` often do not propagate reliably across network mounts.
+  - Always keep `host` in lock/watcher metadata (`owner.json` and `.watchers/<agent>.json`, already built into the included scripts) so PID liveness checks only run on the matching host and never misjudge a remote PID as dead.
+  - Keep GPU/hardware lease scripts running **on the GPU host over SSH**, not over a network mount.
+
+### When an MCP server actually becomes worth it
+
+Layer on a thin MCP server only when:
+- Agents run in **ephemeral cloud sandboxes with no SSH or shared filesystem access** to the host.
+- You scale past **10+ distributed agents** where centralized SQLite transactions, auth, and server-enforced path/lease permissions beat client-side discipline.
+
+If you do build an MCP later, keep it to **3–4 coarse tools** (`mail_sync`, `mail_post`, `board_get`, `lease_run`) backed by the same plain-file/SQLite log so schema overhead stays under ~500 tokens.
+
+---
+
+## 7. Measured sessions
 
 Record completed pairings here using each tool's usage report:
 
