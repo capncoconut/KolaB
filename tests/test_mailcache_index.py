@@ -284,15 +284,17 @@ class MemberIndexInProcess(delivery.InProcess):
 
     def test_new_agent_join_counts_evicted_all_messages_accurately(self):
         d = self.daemon(capacity=64 * KB, max_message=16 * KB, keep=0.05)
-        for m in range(3):
+        for m in range(6):
             for j in range(10):
                 self.send(d, "a", to="all", subject="all-%d-%d" % (m, j), body="x" * 200)
             d.flush("a")
         d2 = self.daemon(capacity=16 * KB, max_message=4 * KB, keep=0.10)
         self.assertTrue(d2.store.evicted_last_id)
+        # Ensure more than JOIN_HEADLINES messages were evicted so the count cannot come from the last 20 alone.
+        self.assertGreater(d2.total - len(d2.store), mc.JOIN_HEADLINES)
         reply, _ = d2.join("newbie")
         self.assertEqual(len(reply["headlines"]), mc.JOIN_HEADLINES)
-        self.assertEqual(reply["older"], 30 - mc.JOIN_HEADLINES)
+        self.assertEqual(reply["older"], 60 - mc.JOIN_HEADLINES)
 
     def test_the_index_is_owner_only_and_written_by_replace(self):
         d = self.daemon(capacity=64 * KB, max_message=16 * KB)
@@ -452,6 +454,41 @@ class MemberIndexInProcess(delivery.InProcess):
             self.assertEqual(d_empty.cursors, {})
             first = self.send(d_empty, "a", to="b", body="first")
             self.assertEqual(self.ids(d_empty.read(agent="b", since="auto")), [first])
+
+    def test_index_ignores_invalid_cursors_and_seen_ids(self):
+        d, groups = self._build_multi_member_archive(n_members=2, msgs_per_member=2)
+        valid_id = groups[0][0]
+        index_path = self.dir / mc.INDEX_NAME
+        data = json.loads(index_path.read_text(encoding="utf-8"))
+        data["cursors"] = {
+            "b": "not-a-msg-id",
+            "all": valid_id,
+            "BAD_AGENT": valid_id,
+            "c": valid_id,
+        }
+        data["seen"] = ["all", "BAD!", "c"]
+        index_path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
+        d2 = self.daemon(capacity=128 * KB, max_message=16 * KB)
+        self.assertEqual(d2.cursors, {"c": valid_id})
+        self.assertNotIn("all", d2.seen)
+        self.assertNotIn("BAD!", d2.seen)
+        self.assertNotIn("BAD_AGENT", d2.seen)
+
+    def test_member_list_with_gap_or_overlap_triggers_rebuild(self):
+        d, groups = self._build_multi_member_archive(n_members=3, msgs_per_member=2)
+        expected = [i for g in groups for i in g]
+        index_path = self.dir / mc.INDEX_NAME
+        for delta in (-10, 10):
+            data = json.loads(index_path.read_text(encoding="utf-8"))
+            # Leave members[1]["offset"] intact so only the end != next offset check catches the gap/overlap.
+            data["members"][0]["end"] += delta
+            index_path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
+            said = []
+            d2 = self.daemon(capacity=128 * KB, max_message=16 * KB, keep=0.05, say=said.append)
+            self.assertTrue(any("Rebuilding" in s for s in said), f"delta={delta}: expected rebuild, got {said}")
+            rebuilt = json.loads(index_path.read_text(encoding="utf-8"))
+            self.assertEqual(rebuilt["members"][0]["end"], rebuilt["members"][1]["offset"])
+            self.assertEqual(self.ids(d2.read(agent="z", since="none", all_traffic=True)), expected)
 
 
 class IndexProcessTests(harness.DaemonCase):
