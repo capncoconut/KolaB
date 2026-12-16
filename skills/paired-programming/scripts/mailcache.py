@@ -139,6 +139,88 @@ def sender_of(msg_id: str) -> str:
     return match.group(4) if match else ""
 
 
+def type_of(msg_id: str) -> str:
+    match = MSG_ID_RE.match(msg_id)
+    return match.group(3) if match else ""
+
+
+# --- what a message says about itself ------------------------------------------
+#
+# The first lines of a message, as `post` writes them, say who it is for. The
+# daemon reads them when a message arrives and when it loads one from the log,
+# so the text is the only source and the log needs no second format.
+
+Meta = collections.namedtuple("Meta", "to reply subject")  # to: agent IDs, empty for all; reply: blocking, yes, no or fyi
+SUBJECT_MAX = 80
+_HEADER_SCAN = 4096  # a header is short: nothing past this many bytes is looked at
+_HEADER_RE = re.compile(r"^# ([a-z][a-z0-9_-]*) to (.+?)( \(fyi\))?: ?(.*)$")
+_FIELD_RE = re.compile(r"^- \*\*(Expecting reply|Blocking):\*\* (yes|no)\s*$")
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]?")
+_CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+
+
+def clean_subject(text: str) -> str:
+    """One line of at most SUBJECT_MAX characters that is safe to print: no escape sequence, no control character."""
+    text = " ".join(_ANSI_RE.sub("", text).split())
+    return _CONTROL_RE.sub("", text)[:SUBJECT_MAX]
+
+
+def recipients_of(text: str):
+    """`all` gives (), `a,b` gives ("a", "b"), anything else gives None."""
+    names = [name.strip() for name in text.split(",")]
+    if names == ["all"]:
+        return ()
+    if any(name == "all" or len(name) > MAX_AGENT_ID or not AGENT_ID_RE.match(name) for name in names):
+        return None
+    return tuple(dict.fromkeys(names))
+
+
+def parse_meta(sender: str, body: bytes, strict: bool = False) -> Meta:
+    """Who a message is for, whether it wants a reply, and its subject.
+
+    Text without a header is for everyone: that is every message written
+    before headers were read, and text from a client that sends none. A first
+    line is a header only if it names `sender`, the writer the daemon was
+    given, so a Markdown title is never taken for one. `strict` is for a
+    message being posted: a header that fails to address it is refused then,
+    while the same line found in an old log goes to everyone.
+    """
+    lines = bytes(body[:_HEADER_SCAN]).decode("utf-8", "replace").split("\n")
+    first = lines[0].rstrip("\r")
+    match = _HEADER_RE.match(first)
+    if not match or match.group(1) != sender:
+        return Meta((), "no", clean_subject(first))
+    to = recipients_of(match.group(2))
+    if to is None:
+        if strict:
+            raise Refusal(
+                "rejected",
+                "Nothing was posted: the first line addresses the message to %r. Address it to all, to one agent ID, "
+                "or to several separated by commas." % (match.group(2),),
+            )
+        to = ()
+    fields = {}
+    for line in lines[1:]:
+        line = line.rstrip("\r")
+        if not line and not fields:
+            continue  # the empty line between the first line and the fields
+        field = _FIELD_RE.match(line)
+        if field:
+            fields.setdefault(field.group(1), field.group(2))
+        elif not line.startswith("- **"):
+            break  # the fields are over: what follows is the sender's text and decides nothing
+    wants_reply = fields.get("Expecting reply") == "yes"
+    if match.group(3):
+        if strict and wants_reply:
+            raise Refusal("rejected", "Nothing was posted: an fyi message cannot expect a reply. Drop --fyi, or post it with --expecting-reply no.")
+        reply = "fyi"
+    elif wants_reply:
+        reply = "blocking" if fields.get("Blocking") == "yes" else "yes"
+    else:
+        reply = "no"
+    return Meta(to, reply, clean_subject(match.group(4)))
+
+
 # --- memory that a second process can read -----------------------------------------
 
 
@@ -343,6 +425,7 @@ class Store:
         self._tail = 0  # where the records end
         self._bodies = 0  # bytes of message text held
         self.ids: list[str] = []
+        self.metas: list[Meta] = []  # what each message says about itself, so that nobody has to read a body to filter
         self._spans: list[tuple[int, int, int]] = []  # (start of the record, start of the text, length of the text)
         self.n_persisted = 0  # how many of the oldest messages are already in the log
         self.n_on_disk = 0  # how many of the oldest messages are in a file: the log, parallel.md or parallel.md.next
@@ -395,6 +478,7 @@ class Store:
         self._buf[text_at : text_at + size] = body
         self._buf[text_at + size : end] = _RECORD_TAIL
         self.ids.append(msg_id)
+        self.metas.append(parse_meta(sender_of(msg_id), body))
         self._spans.append((start, text_at, size))
         self._tail = end
         self._bodies += size
@@ -474,6 +558,7 @@ class Store:
         self._move_down(start, live)
         self.evicted_last_id = self.ids[drop - 1]
         self.ids = self.ids[drop:]
+        self.metas = self.metas[drop:]
         self._spans = [(record - start, offset - start, size) for record, offset, size in self._spans[drop:]]
         self._tail = live
         self._bodies -= freed

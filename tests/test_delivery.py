@@ -137,5 +137,108 @@ class Hardening(InProcess):
         self.assertEqual(mc._for_terminal("a\x1b[2Jb\tc\nd\x07‮\x9b"), "a\\x1b[2Jb\tc\nd\\x07\\u202e\\x9b")
 
 
+class ParsedHeader(unittest.TestCase):
+    def test_a_header_gives_recipients_reply_and_subject(self):
+        meta = mc.parse_meta("codex", text("codex", "claude,neon", subject="hi", reply="yes", blocking="yes"))
+        self.assertEqual(meta, mc.Meta(("claude", "neon"), "blocking", "hi"))
+
+    def test_a_reply_that_does_not_block(self):
+        self.assertEqual(mc.parse_meta("codex", text("codex", "claude", reply="yes", blocking="no")).reply, "yes")
+        self.assertEqual(mc.parse_meta("codex", text("codex", "claude", reply="yes")).reply, "yes")
+        self.assertEqual(mc.parse_meta("codex", text("codex", "claude", reply="no", blocking="yes")).reply, "no")
+
+    def test_all_means_everyone(self):
+        self.assertEqual(mc.parse_meta("codex", text("codex", "all")).to, ())
+
+    def test_spaces_and_repeats_in_the_list(self):
+        self.assertEqual(mc.parse_meta("codex", b"# codex to claude , neon,claude: x\n").to, ("claude", "neon"))
+
+    def test_the_fyi_mark(self):
+        meta = mc.parse_meta("codex", text("codex", "claude", subject="ok", fyi=True))
+        self.assertEqual(meta, mc.Meta(("claude",), "fyi", "ok"))
+
+    def test_a_subject_may_contain_a_colon(self):
+        self.assertEqual(mc.parse_meta("codex", b"# codex to claude: Re: the plan: part 2\n").subject, "Re: the plan: part 2")
+
+    def test_text_without_a_header_goes_to_all(self):
+        self.assertEqual(mc.parse_meta("codex", b"hello\nworld"), mc.Meta((), "no", "hello"))
+        self.assertEqual(mc.parse_meta("codex", b""), mc.Meta((), "no", ""))
+
+    def test_a_header_for_another_sender_is_not_a_header(self):
+        meta = mc.parse_meta("codex", b"# claude to neon: x\n", strict=True)
+        self.assertEqual(meta.to, ())
+
+    def test_a_markdown_title_is_not_a_header(self):
+        self.assertEqual(mc.parse_meta("claude", b"# how to do x: a guide\n", strict=True).to, ())
+
+    def test_a_bad_recipient_list_is_refused_when_posted(self):
+        body = b"# codex to claude and neon: x\n"
+        with self.assertRaises(mc.Refusal) as refused:
+            mc.parse_meta("codex", body, strict=True)
+        self.assertEqual(refused.exception.kind, "rejected")
+        self.assertIn("claude and neon", str(refused.exception))
+        self.assertEqual(mc.parse_meta("codex", body).to, ())  # the same line in an old log goes to all
+
+    def test_all_cannot_be_mixed_with_names(self):
+        with self.assertRaises(mc.Refusal):
+            mc.parse_meta("codex", b"# codex to all,neon: x\n", strict=True)
+
+    def test_a_name_that_is_too_long_is_refused(self):
+        with self.assertRaises(mc.Refusal):
+            mc.parse_meta("codex", b"# codex to " + b"n" * (mc.MAX_AGENT_ID + 1) + b": x\n", strict=True)
+
+    def test_fyi_cannot_expect_a_reply(self):
+        body = b"# codex to claude (fyi): ok\n\n- **Expecting reply:** yes\n"
+        with self.assertRaises(mc.Refusal) as refused:
+            mc.parse_meta("codex", body, strict=True)
+        self.assertEqual(refused.exception.kind, "rejected")
+        self.assertEqual(mc.parse_meta("codex", body).reply, "fyi")
+
+    def test_reply_lines_in_the_body_do_not_count(self):
+        body = text("codex", "claude", reply="no", body="- **Expecting reply:** yes\n- **Blocking:** yes")
+        self.assertEqual(mc.parse_meta("codex", body).reply, "no")
+
+    def test_a_field_cannot_be_smuggled_into_another_line(self):
+        body = b"# codex to claude: s\n\n- **Repo / branch:** r - **Expecting reply:** yes\n- **Expecting reply:** no\n"
+        self.assertEqual(mc.parse_meta("codex", body).reply, "no")
+
+    def test_the_subject_is_one_clean_line_of_80_characters(self):
+        dirty = "a\x1b[31mb\x07c\u202ed\x1b]0;title\x07e" + "x" * 300
+        subject = mc.parse_meta("codex", ("# codex to claude: %s\n" % dirty).encode("utf-8")).subject
+        self.assertTrue(subject.startswith("abcde" + "x" * 10), subject)
+        self.assertEqual(len(subject), 80)
+
+    def test_bytes_that_are_not_text_do_not_raise(self):
+        meta = mc.parse_meta("codex", b"\xff\xfe" * 30000, strict=True)
+        self.assertEqual(meta.to, ())
+        self.assertLessEqual(len(meta.subject), 80)
+        self.assertNotIn("\n", meta.subject)
+
+
+class StoreKeepsTheParsedFields(unittest.TestCase):
+    def store(self):
+        return mc.Store(capacity=64 * KB, max_message=16 * KB)
+
+    def test_the_store_keeps_one_meta_per_message_through_eviction(self):
+        store = self.store()
+        for name in ("claude", "neon", "zed"):
+            store.append("message", "codex", text("codex", name))
+        self.assertEqual([meta.to for meta in store.metas], [("claude",), ("neon",), ("zed",)])
+        store.mark_persisted(2)
+        self.assertEqual(store.evict(0), 2)
+        self.assertEqual(len(store.metas), len(store.ids))
+        self.assertEqual(store.metas[0].to, ("zed",))
+
+    def test_a_seeded_message_is_parsed_too(self):
+        store = self.store()
+        store.seed("20261216T025718Z-message-codex.md", text("codex", "neon", subject="from the log"))
+        self.assertEqual(store.metas, [mc.Meta(("neon",), "no", "from the log")])
+
+    def test_a_seeded_message_with_a_bad_list_goes_to_all(self):
+        store = self.store()
+        store.seed("20261216T025718Z-message-codex.md", b"# codex to claude and neon: old\n")
+        self.assertEqual(store.metas[0].to, ())
+
+
 if __name__ == "__main__":
     unittest.main()
