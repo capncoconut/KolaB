@@ -328,10 +328,10 @@ class MemberIndexInProcess(delivery.InProcess):
         sent = [self.send(d, "a", to="b", body="text %d" % n) for n in range(3)]
         real = mc._write_atomic
 
-        def failing(path, fill):
+        def failing(path, fill, **kw):
             if Path(path).name == mc.INDEX_NAME:
                 raise OSError(28, "No space left on device")
-            return real(path, fill)
+            return real(path, fill, **kw)
 
         mc._write_atomic = failing
         self.addCleanup(setattr, mc, "_write_atomic", real)
@@ -389,10 +389,10 @@ class MemberIndexInProcess(delivery.InProcess):
         d = self.daemon(capacity=8 * KB, max_message=4 * KB, keep=0.25, flush_at=0.50, say=said.append)
         real = mc._write_atomic
 
-        def failing(path, fill):
+        def failing(path, fill, **kw):
             if Path(path).name == mc.INDEX_NAME:
                 raise OSError(28, "No space left on device")
-            return real(path, fill)
+            return real(path, fill, **kw)
 
         mc._write_atomic = failing
         self.addCleanup(setattr, mc, "_write_atomic", real)
