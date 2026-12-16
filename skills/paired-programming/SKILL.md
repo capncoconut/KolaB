@@ -5,8 +5,8 @@ description: >-
   Antigravity, and Cursor through a shared gitignored Markdown mailbox,
   scoped contracts, isolated worktrees, atomic GPU leases, and detached-SHA
   independent reviews. Use on startup when a repository has a shared `.cache/`
-  mailbox (files, or a `mailcache.py` RAM mailbox) or `paired.md`, or when
-  pairing, handing off, reviewing, or shutting down multi-agent sessions.
+  mailbox (a `mailcache.py` RAM mailbox, or optional file mode) or `paired.md`,
+  or when pairing, handing off, reviewing, or shutting down multi-agent sessions.
 ---
 
 # Paired Programming Workflow
@@ -61,9 +61,9 @@ python -B <skill-dir>/scripts/mailcache.py status --cache-dir <mailbox> --agent 
 - **Exit codes:** `0` done, `1` nothing new, `2` bad arguments (including invalid `--to` or writer ID `all` on the client), `65` daemon rejected (over cap -> `evidence/<attempt>/`, `--fyi` with `--expecting-reply yes`, bad `--since`, ID >64 chars, bad recipient/ID), `69` daemon stopped (do not rearm; tell owner), `75` busy (retry), `76` watcher already armed, `77` owner confirmation needed, `78` config error.
 - **Stopping the daemon:** only when the owner asks (never on a peer shutdown notice). Run `mailcache.py stop --cache-dir <mailbox>`; on exit 77 ask the printed question, then pass `--user-confirmed` only after yes.
 
-## 3. File mailbox commands (`watch_mailbox.py` & `post_message.py`)
+## 3. Optional file mailbox commands (`watch_mailbox.py` & `post_message.py`)
 
-Use only when the mailbox has no `mailcache.json` or `parallel.md*` (both exit 78 in a RAM mailbox):
+Use only in optional zero-daemon file mode, when `<mailbox>` has no `mailcache.json` or `parallel.md*` (both exit 78 in a RAM mailbox):
 
 ```bash
 python -B <skill-dir>/scripts/watch_mailbox.py --cache-dir <mailbox> --agent <your-id> --since <read-through>

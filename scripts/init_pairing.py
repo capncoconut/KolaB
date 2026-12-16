@@ -145,9 +145,9 @@ def main() -> int:
     else:
         print("\nPass --write-rules to add the minimal startup blocks automatically, or paste templates/AGENTS.md and templates/CLAUDE.md.")
     print(
-        "\nOptional RAM mailbox (messages in a fixed RAM allocation, one compressed log on disk instead of a file per message).\n"
-        "Start it yourself in a terminal you keep open, before the agents start:\n"
-        f"  python {target / '.claude/skills/paired-programming/scripts/mailcache.py'} serve --cache-dir {cache_dir}"
+        "\nNext: start the RAM mailbox daemon in a terminal you keep open, before the agents start:\n"
+        f"  python {target / '.claude/skills/paired-programming/scripts/mailcache.py'} serve --cache-dir {cache_dir}\n"
+        "(Skip this step to use the optional zero-daemon file mailbox instead.)"
     )
     return 0
 

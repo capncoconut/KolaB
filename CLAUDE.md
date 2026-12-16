@@ -73,8 +73,8 @@ Figures in `README.md` and `pairing-guide.md` (message counts, token ranges, the
 
 The mailbox directory itself decides which transport is in use, and every layer above repeats that rule (`paired.md` section 2.4 is the canonical text):
 
-- **File mailbox** (`post_message.py`, `watch_mailbox.py`): one file per message, no process to run, grows without bound; `post_message.py` enforces fixed 4 KiB (`message`) / 16 KiB (other types) size caps (exit 65).
-- **RAM mailbox** (`mailcache.py`): the human owner runs `mailcache.py serve`; agents connect with `mailcache.py join` and use `mailcache.py post | watch | read`. A directory containing `mailcache.json`, `parallel.md`, `parallel.md.tar.zst`, `parallel.md.tar.xz`, `parallel.md.next`, or `parallel.md.index` is a RAM mailbox, and the file-mode scripts refuse it with exit 78 so the conversation cannot split. The mode is sticky: the compressed log and index outlive the daemon.
+- **RAM mailbox (default)** (`mailcache.py`): the human owner runs `mailcache.py serve`; agents connect with `mailcache.py join` and use `mailcache.py post | watch | read`. A directory containing `mailcache.json`, `parallel.md`, `parallel.md.tar.zst`, `parallel.md.tar.xz`, `parallel.md.next`, or `parallel.md.index` is a RAM mailbox, and the file-mode scripts refuse it with exit 78 so the conversation cannot split. The mode is sticky: the compressed log and index outlive the daemon.
+- **File mailbox (optional, no daemon)** (`post_message.py`, `watch_mailbox.py`): one file per message, no process to run, grows without bound; `post_message.py` enforces fixed 4 KiB (`message`) / 16 KiB (other types) size caps (exit 65).
 
 How `mailcache.py` works (one file holds the store, the log, the daemon, and the client):
 

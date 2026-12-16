@@ -53,7 +53,7 @@ Even with folder bootstrap in place, tell each window its unique writer ID and r
 ```text
 Your agent ID for this session is `<agent-id>` (unique per window, e.g. claude, codex, antigravity, claude2).
 The shared mailbox is `<absolute path to primary checkout>/.cache/`.
-Connect to the mailbox (RAM mode: run `mailcache.py join --cache-dir <mailbox> --agent <agent-id>` and arm the printed background watcher; file mode: start `watch_mailbox.py` before scanning), check for any pause/shutdown notice, read `paired.md` and the latest effective contract/board, and wait for or execute your assigned lane.
+Connect to the mailbox (default RAM mailbox: run `mailcache.py join --cache-dir <mailbox> --agent <agent-id>` and arm the printed background watcher; optional file mode: start `watch_mailbox.py` before scanning), check for any pause/shutdown notice, read `paired.md` and the latest effective contract/board, and wait for or execute your assigned lane.
 ```
 
 Your part as human owner:
@@ -191,7 +191,7 @@ Layer on a thin MCP server only when:
 
 If you do build an MCP later, keep it to **3–4 coarse tools** (`mail_sync`, `mail_post`, `board_get`, `lease_run`) backed by the same plain-file/SQLite log so schema overhead stays under ~500 tokens.
 
-The optional RAM mailbox in section 8 is not an MCP: agents still call a CLI script, so it adds no tool schemas. It does give up the "zero daemon lifecycle" row above in exchange for bounded disk use.
+The default RAM mailbox in section 8 is not an MCP either: agents still call a local CLI script, so it adds no tool schemas. It trades the "zero daemon lifecycle" row above for bounded disk use, addressed delivery, and tracked cursors (and you can skip the daemon to use the optional plain-file mode when you want zero daemon lifecycle).
 
 ---
 
@@ -205,9 +205,9 @@ Record completed pairings here using each tool's usage report:
 
 ---
 
-## 8. Bounded disk use: the RAM mailbox (`mailcache.py`)
+## 8. The RAM mailbox (`mailcache.py`)
 
-A file mailbox never shrinks: every message stays on disk as its own file, so a long multi-agent run keeps growing it. The RAM mailbox replaces those files with a fixed memory allocation and one compressed log.
+By default, KolaB uses a shared-memory RAM mailbox backed by one append-only compressed log on disk. (Skip `mailcache.py serve` if you want the optional zero-daemon file mailbox, where every message stays on disk as its own file forever.)
 
 ### Starting it
 
@@ -221,7 +221,7 @@ The same script is installed under `.agents/skills/paired-programming/scripts/`;
 
 The log is `parallel.md.tar.zst`, whichever Python runs the daemon. Python 3.14 and newer compress it themselves. An older Python has no zstd, so the daemon has the system's bsdtar do it, which Windows 11 ships as `tar.exe`. Both write the same file, so you can change Python between runs. Only on a machine with neither is the log `parallel.md.tar.xz`, and the daemon says so when it starts. A log keeps the compression it was started with.
 
-From then on the directory is a RAM mailbox. Agents connect with `mailcache.py join` and use `mailcache.py post | watch | read`, and the file-mode scripts refuse to run there (exit 78). Agents never start the daemon and never fall back to files: if it is not running, they tell you. (In file mode, `post_message.py` still enforces the same 4 KiB / 16 KiB size caps.)
+From then on the directory is a RAM mailbox. Agents connect with `mailcache.py join` and use `mailcache.py post | watch | read`, and the file-mode scripts refuse to run there (exit 78). Agents never start the daemon and never fall back to files: if it is not running, they tell you. (In optional file mode, `post_message.py` still enforces the same 4 KiB / 16 KiB size caps.)
 
 ### What it does
 
