@@ -43,7 +43,7 @@ python3 /path/to/agentic-paired-programming/scripts/init_pairing.py /path/to/you
 What `init_pairing.py` sets up in your target folder:
 - Verifies `.cache/` is in `.gitignore` (never commits mailbox traffic).
 - Copies `paired.md` into `<repo>/.cache/paired.md` so sandboxed agents can read it inside the repo.
-- Installs `skills/paired-programming/` (including `SKILL.md`, per-tool references, `watch_mailbox.py`, `post_message.py`, and `gpu_lease.py`) into `.agents/skills/paired-programming/` and `.claude/skills/paired-programming/`.
+- Installs `skills/paired-programming/` (including `SKILL.md`, per-tool references, `watch_mailbox.py`, `post_message.py`, `gpu_lease.py`, and `mailcache.py`) into `.agents/skills/paired-programming/` and `.claude/skills/paired-programming/`.
 - Creates (or prints the snippet to append to) `AGENTS.md` and `CLAUDE.md` so **Claude Code, Codex, and Antigravity all listen automatically on startup, resume, and compaction**.
 
 ### First-message onboarding prompt (still useful for assigning each window's ID)
@@ -191,6 +191,8 @@ Layer on a thin MCP server only when:
 
 If you do build an MCP later, keep it to **3–4 coarse tools** (`mail_sync`, `mail_post`, `board_get`, `lease_run`) backed by the same plain-file/SQLite log so schema overhead stays under ~500 tokens.
 
+The optional RAM mailbox in section 8 is not an MCP: agents still call a CLI script, so it adds no tool schemas. It does give up the "zero daemon lifecycle" row above in exchange for bounded disk use.
+
 ---
 
 ## 7. Measured sessions
@@ -200,3 +202,74 @@ Record completed pairings here using each tool's usage report:
 | Date | Task shape | Agents (tool and model) | Usage / traffic | Wall-clock | Blocking review findings | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-08 – 2026-12-14 | Multi-repo 3D head, materials, rig, hair & WebGPU runtime marathon (`charbaby` + `Workbench`) | Codex (coordinator + identity/auditor), Claude Code (`claude`, `claude2`, `claude3`), Antigravity (`antigravity`, `antigravity2`), plus V7 hair lanes (`neon`, `neon2`) | 681 mailbox files (520 msg, 84 review, 39 handoff, 31 study, 6 contracts); 1 shared RTX 4090 | ~6 days (intermittent windows) | Multiple real blockers caught across models: LOD count-reload 404 & stale UI state (`1->2->1`, `1->0->1`), 125k-strand collapse onto 4,092 sites, flat-normal diagnostic control confound, non-translation-invariant camera anchors | Validated single-coordinator board, atomic `mkdir` GPU lease, detached SHA replay, scoped ACKs, and distinct pause vs. shutdown rules |
+
+---
+
+## 8. Bounded disk use: the RAM mailbox (`mailcache.py`)
+
+A file mailbox never shrinks: every message stays on disk as its own file, so a long multi-agent run keeps growing it. The RAM mailbox replaces those files with a fixed memory allocation and one compressed log.
+
+### Starting it
+
+Run the daemon yourself, in a terminal you keep open, before the agents start:
+
+```bash
+python .claude/skills/paired-programming/scripts/mailcache.py serve --cache-dir <repo>/.cache
+```
+
+The same script is installed under `.agents/skills/paired-programming/scripts/`; either copy works.
+
+The log is `parallel.md.tar.zst`, whichever Python runs the daemon. Python 3.14 and newer compress it themselves. An older Python has no zstd, so the daemon has the system's bsdtar do it, which Windows 11 ships as `tar.exe`. Both write the same file, so you can change Python between runs. Only on a machine with neither is the log `parallel.md.tar.xz`, and the daemon says so when it starts. A log keeps the compression it was started with.
+
+From then on the directory is a RAM mailbox. Agents use `mailcache.py post | watch | read`, and the file-mode scripts refuse to run there. Agents never start the daemon and never fall back to files: if it is not running, they tell you.
+
+### What it does
+
+| Setting | Default | Meaning |
+| :--- | :---: | :--- |
+| `--capacity-mb` | 100 | RAM allocated for messages when the daemon starts |
+| `--flush-at` | 90 | Percent full at which the next agent check writes the log |
+| `--keep` | 25 | Percent of the allocation kept in RAM after that write, so recent messages stay instant |
+| `--checkpoint-minutes` | 15 | Unwritten messages are also written once they have waited this long (0 disables) |
+| `--max-message-kb` | 1024 | Largest single message; larger posts are refused so evidence stays in `evidence/` |
+
+1. Agents post into RAM. Nothing is written per message.
+2. Every agent command checks the available memory first. When the allocation is about 90% full, that check writes every unwritten message to one file, `parallel.md`.
+3. The daemon compresses `parallel.md` into the single log, `parallel.md.tar.zst`, reads the result back to verify it, and only then deletes `parallel.md` and frees the oldest messages from RAM. During this step two more files can appear for a moment, `parallel.md.journal` and `parallel.md.frame`; the daemon removes them itself.
+4. Messages that have left RAM are still served to `read` from the log. `mailcache.py export --cache-dir <mailbox> --out all.md` decompresses the whole log, with or without the daemon running. The log is an ordinary tar archive with one `.md` member per write, so `tar -xf parallel.md.tar.zst` unpacks it without this script.
+5. While the daemon runs, a second process that it starts, the keeper, holds the same memory and does nothing. If the daemon is killed, the keeper writes the messages that were not on disk yet to `parallel.md`. `mailcache.py status` shows its process ID, and `--no-keeper` runs without one.
+
+### Stopping it
+
+Press Ctrl+C in the daemon's terminal, or run `mailcache.py stop --cache-dir <mailbox>`. Either way you are asked first:
+
+```text
+[mailcache] Write parallel.md first, then compress it into parallel.md.tar.zst, then stop? [Y/n]
+```
+
+Yes (or Enter) writes `parallel.md`, compresses it, and stops. No keeps the daemon serving. There is no graceful stop that skips the write. An agent asked to stop it gets exit 77 and must bring you that question; it proceeds only with your yes.
+
+The daemon can also be ended in ways that do not wait for an answer. It then writes first and asks second, wherever there is still someone to ask:
+
+| How it ends | What happens | What you are asked |
+| :--- | :--- | :--- |
+| Ctrl+C or Ctrl+Break in its terminal, or `mailcache.py stop` | Nothing, until you answer | The question above. No keeps it serving |
+| You close its window (Windows) | `parallel.md` is written at once, because Windows ends the process about five seconds later | A new window asks "Compress it into parallel.md.tar.zst now? [Y/n]". No answer within 60 seconds counts as yes. No leaves `parallel.md` for the next start |
+| You log off or shut Windows down | `parallel.md` is written at once, then compressed, then the daemon exits | Windows holds the logoff and shows its own "this app is preventing shutdown" screen with the daemon's reason. "Shut down anyway" still leaves `parallel.md` written |
+| A `kill` (SIGTERM) while it has a terminal (tested on Linux; Windows has no signal a program can catch) | `parallel.md` is written at once | The question above, at its terminal. No answer within 10 seconds counts as yes |
+| Its terminal goes away (SIGHUP), or it never had one | It writes, compresses, and exits | Nobody is left to ask |
+| A hard kill of the daemon (`taskkill /F`, `kill -9`, the system running out of memory) | The daemon can do nothing. Its keeper writes the messages that were only in RAM to `parallel.md` at once | "Compress it into parallel.md.tar.zst now? [Y/n]", with no answer within 60 seconds counting as yes. On Windows a new window asks it, as after a closed window. On Linux the keeper asks it at the daemon's terminal, but only if no other program has that terminal by then. Where a shell has the terminal back, or the daemon never had a terminal (on either system), nobody can be asked: the keeper says so and compresses |
+| A power cut, a crash of the machine, or a hard kill of the daemon and its keeper together | Nothing can run | Nothing, and nobody can be asked. The next start says that the last daemon did not close down. See the crash window below |
+
+The logoff row is tested by sending the daemon the same window messages Windows sends. A real logoff was not part of the test run, so the Windows screen itself has not been seen with this daemon.
+
+The keeper needs memory that two processes can map by name. Windows has it. Linux needs room for the whole allocation in `/dev/shm`, which a container often limits to 64 MB. Other systems, macOS among them, are served without a keeper. Whenever there is none, the daemon says so when it starts, and a hard kill then loses what a power cut loses. A keeper that is itself killed is replaced within a few seconds. A kill of the daemon together with everything it started (`taskkill /F /T`) misses the keeper, because the daemon starts it as nobody's child.
+
+The Linux question at the terminal is tested on a terminal the daemon had to itself, and the case of a shell that has the terminal back is tested with a shell that goes on to run another program. A keeper never reads from a terminal that another program is using, since it would take that program's keystrokes.
+
+### What you pay
+
+- **A daemon to keep running, and its keeper.** The file mailbox needs neither. The keeper is an idle Python process that the daemon starts and that ends with it. The allocation is shared between the two, not doubled; on Linux it is taken from `/dev/shm` in full when the daemon starts.
+- **A crash window.** A power cut, a crash of the machine, or a kill of the daemon and its keeper together loses the messages that are still only in RAM: at most the last `--checkpoint-minutes` of traffic (15 minutes by default). Lower it if that is too much. Nothing can ask you anything at that moment. The next `serve` tells you that the last daemon did not close down and when the disk was last written. On Linux the memory outlives both processes until a reboot, so after a kill of both the next `serve` for that mailbox still finds the messages in `/dev/shm` and writes them to the log. A kill of the daemon alone loses nothing while its keeper runs. The file mailbox loses nothing.
+- **Same host only.** The daemon listens on loopback, so remote agents must SSH into its host, as section 6 already recommends.
+- **Compression time and memory.** Compressing a full buffer at the default level is slow, so it runs in the background and agents keep posting meanwhile. If they fill the rest of the allocation before it has finished, a post waits for it, and exits 75 (busy, retry) after five minutes. While it runs, the compressor also needs working memory of its own, outside the allocation. A lower `--level` needs less of both.

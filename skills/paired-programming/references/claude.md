@@ -7,8 +7,8 @@
 
 ## Watcher & waiting
 
-- Run `watch_mailbox.py` in a background shell command so waiting consumes zero model turns.
-- When the watcher exits with new files, immediately rearm a fresh watcher past the newest observed filename, then run a directory scan to reconcile anything missed during the handoff gap.
+- Run `watch_mailbox.py` (RAM mailbox: `mailcache.py watch`) in a background shell command so waiting consumes zero model turns.
+- When the watcher exits with new files, immediately rearm a fresh watcher past the newest observed filename, then run a directory scan (RAM mailbox: `mailcache.py read`) to reconcile anything missed during the handoff gap.
 - On shutdown, explicitly stop the background watcher before sending your final `Expecting reply: no` ACK.
 
 ## Git & shared-tree discipline

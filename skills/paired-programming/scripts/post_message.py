@@ -19,6 +19,21 @@ from pathlib import Path
 
 VALID_TYPES = ("contract", "message", "handoff", "review", "study")
 AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
+# Files that mailcache.py keeps in a mailbox it owns (duplicated in watch_mailbox.py).
+DAEMON_MAILBOX_MARKERS = ("mailcache.json", "parallel.md", "parallel.md.tar.zst", "parallel.md.tar.xz", "parallel.md.next")
+
+
+def _refuse_daemon_mailbox(cache_dir: Path) -> None:
+    """A file posted into a mailbox that the mailcache daemon serves would reach nobody."""
+    for name in DAEMON_MAILBOX_MARKERS:
+        if (cache_dir / name).exists():
+            print(
+                f"ERROR: {cache_dir} is a mailcache mailbox ({name} exists); no file was written. "
+                "Post with `mailcache.py post` (same arguments) instead.",
+                file=sys.stderr,
+                flush=True,
+            )
+            raise SystemExit(78)
 
 
 def _check_gitignored(cache_dir: Path) -> None:
@@ -77,15 +92,19 @@ def main() -> int:
     body_text = body_text.strip()
 
     cache_dir = args.cache_dir.resolve()
+    _refuse_daemon_mailbox(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     if not args.skip_gitignore_check:
         _check_gitignored(cache_dir)
 
+    def one_line(text: str) -> str:  # a line break in a header field would read as another header line
+        return " ".join(text.split())
+
     lines = [
-        f"# {sender} to {args.recipient.strip()}: {args.subject.strip()}",
+        f"# {sender} to {one_line(args.recipient)}: {one_line(args.subject)}",
         "",
-        f"- **Repo / branch:** {args.repo_state.strip()}",
-        f"- **Read through:** `{args.read_through.strip()}`",
+        f"- **Repo / branch:** {one_line(args.repo_state)}",
+        f"- **Read through:** `{one_line(args.read_through)}`",
         f"- **Expecting reply:** {args.expecting_reply}",
     ]
     if args.expecting_reply == "yes":

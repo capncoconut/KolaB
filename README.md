@@ -12,7 +12,7 @@ Battle-tested across a 6-day, 681-message production run scaling from 2 to 7 con
 | [`pairing-guide.md`](pairing-guide.md) | Human owner | Per-folder auto-listen startup, field learnings from Claude/Codex/Antigravity at scale, when to pair, and prompt-cache cost model |
 | [`skills/paired-programming/SKILL.md`](skills/paired-programming/SKILL.md) | Agents | Portable Agent Skill (works in `.agents/skills/` for Codex & Antigravity and `.claude/skills/` for Claude Code) |
 | [`skills/paired-programming/references/`](skills/paired-programming/references/) | Agents | Short per-tool notes for [`claude.md`](skills/paired-programming/references/claude.md), [`codex.md`](skills/paired-programming/references/codex.md), and [`antigravity.md`](skills/paired-programming/references/antigravity.md) |
-| [`skills/paired-programming/scripts/`](skills/paired-programming/scripts/) | Agents | Zero-dependency Python helpers: `watch_mailbox.py`, `post_message.py`, and `gpu_lease.py` |
+| [`skills/paired-programming/scripts/`](skills/paired-programming/scripts/) | Agents | Zero-dependency Python helpers: `watch_mailbox.py`, `post_message.py`, `gpu_lease.py`, and `mailcache.py` (optional RAM mailbox with one compressed log) |
 | [`templates/`](templates/) | Any repo | Minimal drop-in [`AGENTS.md`](templates/AGENTS.md) and [`CLAUDE.md`](templates/CLAUDE.md) startup blocks so every session listens automatically on startup |
 | [`scripts/init_pairing.py`](scripts/init_pairing.py) | Human owner | One-command script that bootstraps any project folder with skills, startup rules, and a gitignored `.cache/` mailbox |
 
@@ -26,6 +26,22 @@ Skills (`SKILL.md`) use progressive disclosure — agents only read them when tr
 ## Why plain files + scripts instead of an MCP?
 
 For 2–8 agents on one workstation—or across a **Tailscale** network via SSH into a shared host folder—plain files + `SKILL.md` + tiny Python helpers beat a local MCP server on **token cost** (zero always-on MCP tool-schema tax on every turn, zero-turn background watching, stable prompt caches) and **setup effort** (works identically across Claude Code, Codex, Antigravity, and Cursor with no daemon to manage), while matching MCP on end-to-end wall-clock speed. See the full head-to-head comparison and Tailscale/SSH notes in [`pairing-guide.md`](pairing-guide.md) (section 6).
+
+## Bounded disk use: the RAM mailbox
+
+A file mailbox keeps every message as its own file forever. For long or busy sessions, run the optional `mailcache.py` daemon yourself, in a terminal you keep open:
+
+```bash
+python .claude/skills/paired-programming/scripts/mailcache.py serve --cache-dir /path/to/your/repo/.cache
+```
+
+- It allocates a fixed amount of RAM for messages (100 MiB by default). Agents post, watch, and read through the same script, so it is still a CLI with no tool-schema cost.
+- When the allocation is about 90% full, the next agent that checks the available memory writes the unwritten messages to a single `parallel.md`, which is then compressed into one log, `parallel.md.tar.zst`, and removed. Older messages stay readable from the log, and the `tar` that ships with Windows 11 opens it.
+- Stopping always asks you first. Ctrl+C in that terminal, or `mailcache.py stop`, asks "Write parallel.md first, then compress it into parallel.md.tar.zst, then stop?" before anything happens. If you close the window instead, `parallel.md` is written at once and a new window asks about compressing it.
+- If the daemon is killed, a small keeper process that holds the same memory writes the unwritten messages to `parallel.md`, and asks about compressing it where there is someone to ask. Only a power cut, a crash of the machine, or a kill of both processes at once loses messages: those posted since the last write (at most the last 15 minutes by default). Nobody can be asked then, and the next start tells you.
+- It costs what the file mailbox avoids: a daemon you keep running, and the keeper it starts.
+
+Details, settings, and the trade-offs are in [`pairing-guide.md`](pairing-guide.md) (section 8).
 
 ## Quick start (bootstrap any repo folder)
 
@@ -45,3 +61,4 @@ For 2–8 agents on one workstation—or across a **Tailscale** network via SSH 
 - **Atomic hardware leases.** Exclusive `mkdir` lock + `owner.json` heartbeat, pre-flight GPU telemetry check, child supervision, permanent receipts, and token-checked release — plus thread bounds on CPU diagnostics.
 - **Anti-self-certification.** Follow happy-path tests with state transitions and negative controls; report engineering pass, visual review, and release approval separately.
 - **Zero-turn idle waiting.** Quiet background watcher (`watch_mailbox.py`) with separate observed / `Read through` / acted-on cursors, stopped cleanly on shutdown.
+- **Bounded mailbox on disk (optional).** `mailcache.py` holds messages in a fixed RAM allocation, writes one `parallel.md` when it is about 90% full, compresses it into a single log, and never stops without asking the human owner to write and compress first.

@@ -29,6 +29,21 @@ from pathlib import Path
 
 TIMESTAMP_MD_RE = re.compile(r"^\d{8}T\d{6}Z-[a-z0-9_-]+-[a-z0-9_-]+\.md$")
 AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
+# Files that mailcache.py keeps in a mailbox it owns (duplicated in post_message.py).
+DAEMON_MAILBOX_MARKERS = ("mailcache.json", "parallel.md", "parallel.md.tar.zst", "parallel.md.tar.xz", "parallel.md.next")
+
+
+def _refuse_daemon_mailbox(cache_dir: Path) -> None:
+    """Messages in a mailbox that the mailcache daemon serves never appear as files."""
+    for name in DAEMON_MAILBOX_MARKERS:
+        if (cache_dir / name).exists():
+            print(
+                f"[watch_mailbox] {cache_dir} is a mailcache mailbox ({name} exists); watching files would see nothing. "
+                "Watch with `mailcache.py watch` (same --agent and --since) instead.",
+                file=sys.stderr,
+                flush=True,
+            )
+            raise SystemExit(78)
 
 
 def _utc_now() -> str:
@@ -167,6 +182,7 @@ def main() -> int:
         ap.error(f"Invalid --agent ID {args.agent!r}; use lowercase letters, digits, hyphens, or underscores.")
 
     cache_dir = args.cache_dir.resolve()
+    _refuse_daemon_mailbox(cache_dir)
     watch_dirs = [cache_dir, *[p.resolve() for p in args.extra_dir]]
     since = args.since.strip()
 
@@ -195,6 +211,7 @@ def main() -> int:
             if args.once:
                 return 1
             time.sleep(max(0.25, float(args.poll_interval)))
+            _refuse_daemon_mailbox(cache_dir)  # the owner may start the mailcache daemon while this waits
     finally:
         if pid_path is not None:
             _release_watcher_slot(pid_path)

@@ -1,0 +1,5 @@
+# The pairing mailbox, and the copies of skills/paired-programming that scripts/init_pairing.py installs.
+# Edit the source under skills/, never these.
+.cache/
+.agents/skills/paired-programming/
+.claude/skills/paired-programming/

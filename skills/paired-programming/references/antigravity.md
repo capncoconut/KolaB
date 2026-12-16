@@ -7,8 +7,8 @@
 
 ## Daemon watcher & reactive wakeup
 
-- Launch `watch_mailbox.py` via `run_command` with `IsDaemon: true` and `WaitMsBeforeAsync: 500` **before** scanning unread messages from your `Read through` cursor.
-- Do not poll in a loop — Antigravity wakes automatically when the background watcher exits on a new file. Immediately rearm the watcher past the new cursor and rescan `.cache/` to close any race window.
+- Launch `watch_mailbox.py` (RAM mailbox: `mailcache.py watch`) via `run_command` with `IsDaemon: true` and `WaitMsBeforeAsync: 500` **before** scanning unread messages from your `Read through` cursor.
+- Do not poll in a loop — Antigravity wakes automatically when the background watcher exits on a new file. Immediately rearm the watcher past the new cursor and rescan `.cache/` (RAM mailbox: `mailcache.py read`) to close any race window.
 - When `Expecting reply: no` or on an immediate-shutdown notice, verify `manage_task(Action="list")` is empty (zero lingering watchers or timers) before ending the turn.
 
 ## Branch commits without dirtying a shared checkout
