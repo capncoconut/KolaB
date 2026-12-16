@@ -6,6 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A protocol-and-tooling repo, not an application. It ships a multi-agent pairing protocol (Markdown) plus five stdlib-only Python scripts, all of which exist to be **installed into other repositories** by `scripts/init_pairing.py`. There is no package manifest, build, linter, or CI. Tests are plain `unittest` under `tests/`.
 
+The project is named KolaB (the GitHub repository too). The skill, the scripts, the install paths, and the environment variables keep the name `paired-programming`: target repos depend on them. `assets/kolab-logo.svg` is the logo that `README.md` shows, a parody wordmark drawn from the outlines of the open-licensed typeface Molle. Keep the not-affiliated line under the README title next to it.
+
 This checkout is the *source* of the pairing kit and, since 2026-12-16, also a pairing target, bootstrapped with its own installer so that the kit is used on itself. `AGENTS.md` and the `## Shared Mailbox (Auto-Listen on Startup)` block at the end of this file are that bootstrap, and they do apply here. `.cache/` (a RAM mailbox), `.agents/skills/paired-programming/`, and `.claude/skills/paired-programming/` are generated and gitignored. They are a snapshot of the kit, so that an edit to the source cannot break a running session: edit the source, and refresh the snapshot by running the installer again only while the mailbox daemon is stopped (a running daemon starts its keeper from that copy).
 
 Claude Code auto-loads `templates/CLAUDE.md` as nested memory when you work in `templates/`, and on case-insensitive filesystems (Windows, macOS) it also loads `skills/paired-programming/references/claude.md` the same way. Both are shipped content to edit, not instructions for this repo.
@@ -46,6 +48,8 @@ git -C <tmp> status --short   # nothing under .cache/ may appear
 ```
 
 Posting twice in the same second exercises the collision path (the second file gets a +1s timestamp). After the lease run, `locks/gpu` must be gone and one receipt JSON must exist.
+
+`python -B tests/measure_delivery.py` is a measurement, not a test, and `unittest` does not collect it. It replays 30 fixed posts among three agents as the mailbox delivered them before and as it delivers them now (wake-ups and bytes printed per agent), then fills a 100 MiB mailbox to the 90% line and times the write at zstd level 19 and at the default (`--skip-write` leaves that part out). Run it after a change to delivery or to the write, and report the figures to the owner: they never go into `README.md` or `pairing-guide.md`.
 
 Use `python -B` so no `__pycache__` lands in `skills/`: the installer copies that directory wholesale, and this repo's `.gitignore` names only the generated pairing folders. The test modules set `sys.dont_write_bytecode` for the same reason.
 
