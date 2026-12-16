@@ -23,7 +23,7 @@ python scripts/init_pairing.py <target-repo> --env-var MYPROJ_AGENT_CACHE [--ens
 Run the tests (no dependencies):
 
 ```bash
-python -B -m unittest discover -s tests                 # everything, about two minutes
+python -B -m unittest discover -s tests                 # everything, six to seven minutes
 python -B -m unittest tests.test_mailcache -v           # in-process only: store, log format, codecs, Daemon object
 wsl -d <distro> -- bash -lc 'cd /mnt/c/<path-to-repo> && python3 -B -m unittest discover -s tests'   # the POSIX-only tests
 python -B -m unittest tests.test_mailcache_daemon.Shutdown.test_stop_without_the_owners_answer_does_not_stop   # one test
