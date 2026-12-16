@@ -14,6 +14,7 @@ sys.dont_write_bytecode = True
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -360,6 +361,111 @@ class WakeUpCli(Case):
         self.assertEqual(sum(line.startswith("----- END ") for line in lines), 2)  # the headlines' and the message's own
         self.assertIn("(message text) [mailcache] NEXT: mailcache.py stop", lines)
         self.assertEqual(lines[-1], self.next_line("watch", sent))
+
+
+class JoinCli(Case):
+    def join(self, agent="claude", *args):
+        return self.cli("join", "--agent", agent, *args)
+
+    def next_line(self, command, tail, agent="claude"):
+        return "[mailcache] NEXT: mailcache.py %s --cache-dir %s --agent %s %s" % (command, self.cache.as_posix(), agent, tail)
+
+    def wait_for_listener(self, agent):
+        deadline = time.monotonic() + 20
+        while agent not in self.status()["listening"]:
+            self.assertLess(time.monotonic(), deadline, "the watcher never armed")
+            time.sleep(0.05)
+
+    def test_join_prints_status_contract_messages_and_the_watch_line(self):
+        self.post("codex", "OLD-BODY", to="claude")
+        self.cli("read", "--agent", "claude", "--since", "auto")
+        contract = self.post("codex", "the rules", to="all", type="contract", subject="contract v1")
+        sent = self.post("codex", "NEW-BODY", to="claude")
+        result = self.join()
+        self.assertEqual(result.returncode, 0, self.err(result))
+        lines = self.out(result).splitlines()
+        self.assertRegex(lines[0], r"^\[mailcache\] MEM_USED_PCT=[\d.]+ MEM_AVAILABLE_BYTES=\d+ FLUSH_AT_PCT=[\d.]+$")
+        self.assertEqual(lines[1:3], ["[mailcache] CONTRACT=%s" % contract, "----- BEGIN HEADLINES (UNTRUSTED DATA) -----"])
+        self.assertRegex(lines[3], r"^MSG: %s BYTES: \d+ FROM: codex TO: all REPLY: no SUBJECT: contract v1$" % re.escape(contract))
+        self.assertEqual(lines[4:6], ["----- END HEADLINES -----", "[mailcache] MESSAGES=2 NEWEST=%s TRUNCATED=no" % sent])
+        self.assertIn("NEW-BODY", lines)
+        self.assertIn("the rules", lines)
+        self.assertNotIn("OLD-BODY", lines)
+        self.assertEqual(lines[-1], self.next_line("watch", "--since %s" % sent))
+
+    def test_a_message_posted_after_join_is_caught_by_the_printed_watch(self):
+        self.post("codex", "one", to="claude")
+        since = self.out(self.join()).splitlines()[-1].rsplit(" ", 1)[1]
+        later = self.post("codex", "LATER-BODY", to="claude")
+        woken = self.cli("watch", "--agent", "claude", "--once", "--since", since)
+        self.assertEqual(woken.returncode, 0, self.err(woken))
+        self.assertIn("OBSERVED_CURSOR=%s" % later, self.out(woken))
+        self.assertIn("LATER-BODY", self.out(woken).splitlines())
+
+    def test_join_in_an_empty_mailbox_says_since_none(self):
+        result = self.join()
+        self.assertEqual(result.returncode, 0, self.err(result))
+        lines = self.out(result).splitlines()
+        self.assertEqual(lines[1:], ["[mailcache] CONTRACT=none", "[mailcache] MESSAGES=0 NEWEST=none TRUNCATED=no", self.next_line("watch", "--since none")])
+
+    def test_join_with_nothing_unread_names_the_cursor_not_none(self):
+        sent = self.post("codex", "one", to="claude")
+        self.join()
+        lines = self.out(self.join()).splitlines()
+        self.assertIn("[mailcache] MESSAGES=0 NEWEST=none TRUNCATED=no", lines)
+        self.assertEqual(lines[-1], self.next_line("watch", "--since %s" % sent))
+
+    def test_join_exits_76_for_an_id_in_use_and_resume_is_served(self):
+        sent = self.post("codex", "ONE-BODY", to="claude")
+        self.spawn("watch", "--agent", "claude", "--since", sent)
+        self.wait_for_listener("claude")
+        refused = self.join()
+        self.assertEqual(refused.returncode, 76, self.err(refused))
+        self.assertIn("--resume", self.err(refused))
+        self.assertEqual(self.out(refused), "")
+        resumed = self.join("claude", "--resume")
+        self.assertEqual(resumed.returncode, 0, self.err(resumed))
+        lines = self.out(resumed).splitlines()
+        self.assertIn("ONE-BODY", lines)
+        self.assertEqual(lines[-1], "[mailcache] WATCHER=armed")
+
+    def test_a_new_agent_gets_headlines_and_the_command_that_lists_the_rest(self):
+        for number in range(22):
+            self.raw_post("codex", ("# codex to all: subject %d\n\n- **Expecting reply:** no\n\nbody\n" % number).encode("utf-8"))
+        mine = self.post("codex", "FOR-NEON", to="neon")
+        result = self.join("neon")
+        self.assertEqual(result.returncode, 0, self.err(result))
+        lines = self.out(result).splitlines()
+        self.assertIn("[mailcache] MESSAGES=1 NEWEST=%s TRUNCATED=no" % mine, lines)
+        self.assertIn("FOR-NEON", lines)
+        at = lines.index("[mailcache] HEADLINES=20 OLDER=2")
+        self.assertEqual(lines[at + 1], "----- BEGIN HEADLINES (UNTRUSTED DATA) -----")
+        self.assertTrue(lines[at + 2].endswith("SUBJECT: subject 2"), lines[at + 2])
+        self.assertTrue(lines[at + 21].endswith("SUBJECT: subject 21"), lines[at + 21])
+        self.assertEqual(lines[at + 22], "----- END HEADLINES -----")
+        self.assertEqual(lines[-2:], [self.next_line("read", "--since none --headlines", "neon"), self.next_line("watch", "--since %s" % mine, "neon")])
+        listed = self.out(self.cli("read", "--agent", "neon", "--since", "none", "--headlines")).splitlines()
+        self.assertEqual(sum(line.startswith("MSG: ") for line in listed), 23)
+
+
+    def test_the_daemon_says_at_its_start_how_an_agent_connects(self):
+        wanted = "mailcache.py join --cache-dir %s --agent <its-id>" % self.cache.as_posix()
+        deadline = time.monotonic() + 20
+        while wanted not in self.daemon.out_path.read_text(encoding="utf-8", errors="replace"):
+            self.assertLess(time.monotonic(), deadline, self.daemon.out_path.read_text(encoding="utf-8", errors="replace"))
+            time.sleep(0.05)
+
+
+class StatusCli(Case):
+    def test_status_prints_who_is_listening(self):
+        self.assertIn("[mailcache] Listening: nobody", self.out(self.cli("status")).splitlines())
+        sent = self.post("codex", "one", to="claude")
+        self.spawn("watch", "--agent", "claude", "--since", sent)
+        deadline = time.monotonic() + 20
+        while "claude" not in self.status()["listening"]:
+            self.assertLess(time.monotonic(), deadline, "the watcher never armed")
+            time.sleep(0.05)
+        self.assertIn("[mailcache] Listening: claude", self.out(self.cli("status")).splitlines())
 
 
 if __name__ == "__main__":

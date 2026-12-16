@@ -716,5 +716,142 @@ class WakeUp(InProcess):
         self.assertTrue(mc._next_command("read", Path("C:/a/.cache"), "b", "none", more=" --headlines").endswith(" --agent b --since none --headlines"))
 
 
+class Joining(InProcess):
+    def delivered(self, reply) -> list:
+        return [item["id"] for item in reply["messages"]]
+
+    def test_a_returning_agent_gets_what_it_has_not_read(self):
+        daemon = self.daemon()
+        self.send(daemon, "a", "b")
+        daemon.read(agent="b", since="auto")
+        two, three = self.send(daemon, "a", "b", body="two"), self.send(daemon, "a", "all", body="three")
+        reply, payload = daemon.join("b")
+        self.assertEqual((self.delivered(reply), reply["new"], reply["truncated"]), ([two, three], False, False))
+        self.assertEqual(payload, text("a", "b", body="two") + text("a", "all", body="three"))
+        self.assertEqual((reply["cursor"], daemon.cursors["b"]), (three, three))
+        self.assertEqual((reply["headlines"], reply["older"]), ([], 0))
+
+    def test_join_names_the_newest_contract(self):
+        daemon = self.daemon()
+        self.send(daemon, "a", "all", msg_type="contract", subject="old contract")
+        newest = self.send(daemon, "a", "b", msg_type="contract", subject="the contract for b")
+        self.send(daemon, "a", "c", msg_type="contract", subject="not for b")
+        self.send(daemon, "a", "b")
+        contract = daemon.join("b")[0]["contract"]
+        self.assertEqual((contract["id"], contract["subject"], contract["to"]), (newest, "the contract for b", "b"))
+
+    def test_a_contract_you_wrote_yourself_counts(self):
+        daemon = self.daemon()
+        mine = self.send(daemon, "b", "all", msg_type="contract", subject="mine")
+        self.assertEqual(daemon.join("b")[0]["contract"]["id"], mine)
+
+    def test_without_a_contract_join_says_so(self):
+        daemon = self.daemon()
+        self.send(daemon, "a", "b")
+        self.assertIsNone(daemon.join("b")[0]["contract"])
+
+    def test_a_contract_that_left_ram_comes_from_older_contracts(self):
+        daemon = self.daemon()
+        headline = {"id": "20200101T000000Z-contract-a.md", "bytes": 9, "from": "a", "to": "all", "reply": "no", "subject": "kept by the index"}
+        other = dict(headline, id="20200102T000000Z-contract-a.md", to="c")
+        daemon._older_contracts = lambda: [headline, other]
+        self.assertEqual(daemon.join("b")[0]["contract"], headline)
+
+    def test_join_with_a_watcher_armed_is_refused_and_moves_nothing(self):
+        daemon = self.daemon()
+        sent = self.send(daemon, "a", "b")
+        self.waiting_watcher(daemon, "b", since=sent)
+        with self.assertRaises(mc.Refusal) as refused:
+            daemon.join("b")
+        self.assertEqual(refused.exception.kind, "already")
+        self.assertIn("--resume", str(refused.exception))
+        self.assertNotIn("b", daemon.cursors)
+
+    def test_join_resume_is_served_and_says_a_watcher_is_armed(self):
+        daemon = self.daemon()
+        sent = self.send(daemon, "a", "b")
+        self.waiting_watcher(daemon, "b", since=sent)
+        reply, _ = daemon.join("b", resume=True)
+        self.assertEqual((self.delivered(reply), reply["watching"]), ([sent], True))
+        self.assertFalse(daemon.join("c", resume=True)[0]["watching"])
+
+    def test_a_new_agent_gets_its_own_mail_in_full_and_headlines_for_the_rest(self):
+        daemon = self.daemon()
+        to_all = [self.send(daemon, "a", "all", subject="all %d" % n) for n in range(30)]
+        mine = [self.send(daemon, "a", "neon", body="for neon %d" % n) for n in range(2)]
+        self.send(daemon, "a", "c")
+        newest = self.send(daemon, "neon", "all", body="neon's own message")
+        reply, payload = daemon.join("neon")
+        self.assertTrue(reply["new"])
+        self.assertEqual(self.delivered(reply), mine)
+        self.assertEqual(payload, b"".join(text("a", "neon", body="for neon %d" % n) for n in range(2)))
+        self.assertEqual([item["id"] for item in reply["headlines"]], to_all[-20:])
+        self.assertEqual(reply["headlines"][-1]["subject"], "all 29")
+        self.assertEqual(reply["older"], 10)
+        self.assertEqual((reply["cursor"], daemon.cursors["neon"]), (newest, newest))
+        self.assertEqual(self.ids(daemon.read(agent="neon", since="auto")), [])
+        self.assertFalse(daemon.join("neon")[0]["new"])
+
+    def test_a_new_agent_finds_its_own_mail_in_the_log_too(self):
+        daemon = self.daemon()
+        mine = self.send(daemon, "a", "neon")
+        for_all = self.send(daemon, "a", "all")
+        self.to_the_log(daemon)
+        reply, payload = daemon.join("neon")
+        self.assertEqual((self.delivered(reply), payload), ([mine], text("a", "neon")))
+        self.assertEqual(([item["id"] for item in reply["headlines"]], reply["older"]), ([for_all], 0))
+        self.assertEqual(reply["cursor"], for_all)
+
+    def test_a_new_agent_in_an_empty_mailbox(self):
+        daemon = self.daemon()
+        reply, payload = daemon.join("neon")
+        self.assertEqual(
+            (reply["messages"], reply["headlines"], reply["older"], reply["cursor"], reply["contract"], payload),
+            ([], [], 0, "", None, b""),
+        )
+
+    def test_a_truncated_join_stops_at_what_was_delivered(self):
+        daemon = self.daemon(read_budget=3000)
+        self.send(daemon, "a", "b")
+        daemon.read(agent="b", since="auto")
+        sent = [self.send(daemon, "a", "b", body="x" * 1000) for _ in range(5)]
+        reply, _ = daemon.join("b")
+        got = self.delivered(reply)
+        self.assertTrue(reply["truncated"])
+        self.assertLess(len(got), 5)
+        self.assertEqual((reply["cursor"], daemon.cursors["b"]), (got[-1], got[-1]))
+        while len(got) < 5:
+            got += self.ids(daemon.read(agent="b", since="auto"))
+        self.assertEqual(got, sent)
+
+    def test_join_registers_no_watcher_and_marks_the_agent_as_seen(self):
+        daemon = self.daemon()
+        daemon.join("zed")
+        self.assertEqual(daemon.watchers, {})
+        self.assertEqual(daemon.post("a", "message", text("a", "zed"))["unknown"], [])
+
+    def test_all_cannot_join(self):
+        daemon = self.daemon()
+        for bad in ("all", "Not An Id", ""):
+            with self.assertRaises(mc.Refusal) as refused:
+                daemon.join(bad)
+            self.assertEqual(refused.exception.kind, "rejected")
+
+    def test_join_with_all_traffic_delivers_other_agents_mail(self):
+        daemon = self.daemon()
+        self.send(daemon, "a", "b")
+        daemon.read(agent="b", since="auto")
+        other = self.send(daemon, "a", "c")
+        self.assertEqual(self.delivered(daemon.join("b", all_traffic=True)[0]), [other])
+
+    def test_status_lists_who_is_listening(self):
+        daemon = self.daemon()
+        self.assertEqual(daemon.status()["listening"], [])
+        sent = self.send(daemon, "a", "b")
+        self.waiting_watcher(daemon, "b", since=sent)
+        self.waiting_watcher(daemon, "a", since=sent)
+        self.assertEqual(daemon.status()["listening"], ["a", "b"])
+
+
 if __name__ == "__main__":
     unittest.main()

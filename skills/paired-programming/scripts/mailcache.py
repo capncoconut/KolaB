@@ -3,7 +3,12 @@
 
 One daemon per mailbox directory holds every message in a single preallocated
 buffer (100 MiB by default) instead of one file per message. Agents talk to it
-with the subcommands of this script (`post`, `watch`, `read`, `status`).
+with the subcommands of this script (`join`, `post`, `watch`, `read`, `status`).
+
+- A message goes to the agents it names. The daemon keeps, for each agent, the
+  newest message it has handed over: `join` and `read --since auto` continue
+  there, and a watcher wakes with one headline per message, and with the text
+  in the same answer when it is short.
 
 - Every agent command first checks the available memory. Once the buffer is
   about 90% full, the next agent that checks writes the messages to
@@ -1175,6 +1180,7 @@ _MAX_LISTED = 5000
 _MAX_IDS = 100  # how many messages one `read --id` may ask for
 INLINE_EACH = 2048  # a watcher is handed the text with its wake-up only if every message is at most this long,
 INLINE_TOTAL = 8192  # and all of them together at most this long. Otherwise it gets headlines and reads.
+JOIN_HEADLINES = 20  # an agent that is new is shown this many headlines of the messages that do not name it
 
 
 _ALL_IS_NO_ID = "`all` is the address for everyone, so it cannot be a writer ID."
@@ -2076,7 +2082,7 @@ class Daemon:
     def status(self, agent: str = "") -> dict:
         with self.cond:
             wrote = self._check_memory(agent) if agent else None
-            return dict(self._snapshot(), wrote=wrote)
+            return dict(self._snapshot(), wrote=wrote, listening=sorted(self.watchers))
 
     def post(self, sender, msg_type, body: bytes) -> dict:
         if not isinstance(sender, str) or not AGENT_ID_RE.match(sender):
@@ -2239,7 +2245,7 @@ class Daemon:
         )
 
     def read(
-        self, agent="", since="", include_self=False, only_from="", last=None, with_bodies=True, all_traffic=False, ids=None
+        self, agent="", since="", include_self=False, only_from="", last=None, with_bodies=True, all_traffic=False, ids=None, wanted=None
     ) -> dict:
         if last is not None and (not isinstance(last, int) or last < 1):
             raise Refusal("rejected", "--last needs a positive number.")
@@ -2250,7 +2256,7 @@ class Daemon:
         # A plain read hands over text, and what it hands over counts as delivered. One that is
         # narrowed to a sender, or that takes the newest few, leaves messages behind it unread.
         moves = bool(agent) and with_bodies and last is None and not only_from
-        wanted = self._deliverable(agent, include_self, only_from, all_traffic)
+        wanted = wanted or self._deliverable(agent, include_self, only_from, all_traffic)
         with self.cond:
             wrote = self._check_memory(agent) if agent else None
             if agent:
@@ -2306,6 +2312,97 @@ class Daemon:
             cursor=cursor,
             missing=[],
         )
+
+    def _contract_for(self, agent: str, all_traffic: bool):
+        """The headline of the newest contract that concerns `agent`, or None. Under the lock."""
+        store = self.store
+        concerns = self._deliverable(agent, True, "", all_traffic)  # one that the agent wrote itself counts
+        for index in range(len(store) - 1, -1, -1):
+            msg_id = store.ids[index]
+            if type_of(msg_id) == "contract" and concerns(msg_id, store.metas[index]):
+                return self._headline(msg_id, store.size(index), store.metas[index])
+        for headline in reversed(self._older_contracts()):
+            if all_traffic or headline["from"] == agent or headline["to"] == "all" or agent in headline["to"].split(","):
+                return headline
+        return None
+
+    def _history_for(self, agent: str, upto: str, all_traffic: bool):
+        """What an agent that is new gets of the messages that do not name it, up to `upto`.
+
+        Returns the headlines of the newest JOIN_HEADLINES of them, and how many older ones there are.
+        """
+        if not upto:
+            return [], 0
+        may_see = self._deliverable(agent, False, "", all_traffic)
+        count = [0]
+
+        def history(msg_id: str, meta: Meta) -> bool:
+            wanted = may_see(msg_id, meta) and agent not in meta.to
+            count[0] += wanted
+            return wanted
+
+        newest = collections.deque(maxlen=JOIN_HEADLINES)
+        with self.cond:
+            store = self.store
+            for index in range(store.index_after(upto)):
+                if history(store.ids[index], store.metas[index]):
+                    newest.append((store.ids[index], store.size(index), store.metas[index]))
+            evicted_last = store.evicted_last_id
+            limit = self.verified_size
+        older = []
+        if evicted_last:  # all of it has to be looked at for the count, also when RAM alone fills the list
+            older, _ = self._from_log("", min(upto, evicted_last), limit, history, JOIN_HEADLINES, False)
+        listed = ([(msg_id, size, meta) for msg_id, size, _, meta in older] + list(newest))[-JOIN_HEADLINES:]
+        return [self._headline(*item) for item in listed], count[0] - len(listed)
+
+    def join(self, agent, resume=False, all_traffic=False):
+        """What an agent needs when it starts or comes back, in one answer: (reply, text).
+
+        The reply names the newest contract that concerns the agent, and holds
+        what it has not been delivered yet, with the text. For an agent the
+        daemon has no cursor for, that is the messages that name it; of the
+        others it gets the newest headlines and a count. Either way its cursor
+        ends at the newest message delivered, which is where its watcher starts.
+
+        One writer ID is one session. A watcher that is armed for the ID means
+        that the session is alive, so a second `join` is refused unless it says
+        that it is that same session coming back (`resume`).
+        """
+        if not isinstance(agent, str) or not AGENT_ID_RE.match(agent):
+            raise Refusal("rejected", "Invalid agent ID %r." % (agent,))
+        if agent == "all":
+            raise Refusal("rejected", _ALL_IS_NO_ID)
+        with self.cond:
+            watching = agent in self.watchers
+            if watching and not resume:
+                raise Refusal(
+                    "already",
+                    "A watcher is armed for agent=%s. If it is this session's own, run join again with --resume. "
+                    "If it is not, another session is using this writer ID: pick a different one." % agent,
+                )
+            new = agent not in self.cursors
+        headlines, older = [], 0
+        if new:
+            result = self.read(
+                agent=agent, all_traffic=all_traffic, wanted=lambda msg_id, meta: sender_of(msg_id) != agent and agent in meta.to
+            )
+            headlines, older = self._history_for(agent, result["cursor"], all_traffic)
+        else:
+            result = self.read(agent=agent, since="auto", all_traffic=all_traffic)
+        items, metas = result.pop("items"), result.pop("metas")
+        del result["missing"]
+        with self.cond:
+            contract = self._contract_for(agent, all_traffic)
+        reply = dict(
+            result,
+            messages=[self._headline(item[0], item[1], meta) for item, meta in zip(items, metas)],
+            new=new,
+            watching=watching,
+            headlines=headlines,
+            older=older,
+            contract=contract,
+        )
+        return reply, b"".join(item[2] for item in items)
 
     def flush(self, agent: str = "") -> dict:
         with self.cond:
@@ -2547,6 +2644,9 @@ class Daemon:
             return self.post(header.get("sender"), header.get("type"), body), b"", None
         if op == "flush":
             return self.flush(agent), b"", None
+        if op == "join":
+            reply, payload = self.join(agent, resume=bool(header.get("resume")), all_traffic=bool(header.get("all_traffic")))
+            return reply, payload, None
         if op == "read":
             result = self.read(
                 agent=agent,
@@ -2923,18 +3023,17 @@ def _print_headlines(items) -> None:
 _PLAIN_PATH_RE = re.compile(r"^[A-Za-z0-9_./:~+-]+$")
 
 
-def _next_command(command: str, cache_dir, agent: str, since: str, all_traffic: bool = False, more: str = "") -> str:
-    """The command to run next, spelled out, so that its reader has nothing to assemble.
+def _path_arg(path) -> str:
+    """A folder as it is written into a command line: with forward slashes, which every shell on Windows takes too."""
+    text = Path(path).as_posix()
+    return text if _PLAIN_PATH_RE.match(text) else '"%s"' % text
 
-    The folder is the one this command was given, with forward slashes, which
-    every shell on Windows takes too.
-    """
-    where = Path(cache_dir).as_posix()
-    if not _PLAIN_PATH_RE.match(where):
-        where = '"%s"' % where
+
+def _next_command(command: str, cache_dir, agent: str, since: str, all_traffic: bool = False, more: str = "") -> str:
+    """The command to run next, spelled out, so that its reader has nothing to assemble. The folder is the one this command was given."""
     return "[mailcache] NEXT: mailcache.py %s --cache-dir %s --agent %s%s --since %s%s" % (
         command,
-        where,
+        _path_arg(cache_dir),
         agent,
         " --all-traffic" if all_traffic else "",
         since,
@@ -3042,6 +3141,39 @@ def cmd_read(parser, args) -> int:
     return 0
 
 
+def cmd_join(parser, args) -> int:
+    agent = _agent_arg(parser, args.agent)
+    reply, payload = call(args.cache_dir, "join", agent=agent, resume=args.resume, all_traffic=args.all_traffic)
+    _note_write(reply)
+    print(
+        "[mailcache] MEM_USED_PCT=%.1f MEM_AVAILABLE_BYTES=%d FLUSH_AT_PCT=%.1f"
+        % (reply["used_pct"], reply["available_bytes"], reply["flush_at_pct"]),
+        flush=True,
+    )
+    contract = reply["contract"]
+    print("[mailcache] CONTRACT=%s" % (contract["id"] if contract else "none"), flush=True)
+    if contract:
+        _print_headlines([contract])
+    items = reply["messages"]
+    print(
+        "[mailcache] MESSAGES=%d NEWEST=%s TRUNCATED=%s" % (len(items), items[-1]["id"] if items else "none", "yes" if reply["truncated"] else "no"),
+        flush=True,
+    )
+    _print_messages(reply, payload)
+    if reply["headlines"]:
+        print("[mailcache] HEADLINES=%d OLDER=%d" % (len(reply["headlines"]), reply["older"]), flush=True)
+        _print_headlines(reply["headlines"])
+    if reply["older"]:
+        print(_next_command("read", args.cache_dir, agent, "none", args.all_traffic, " --headlines"), flush=True)
+    if reply["truncated"]:
+        print(_next_command("read", args.cache_dir, agent, "auto", args.all_traffic), flush=True)
+    if reply["watching"]:
+        print("[mailcache] WATCHER=armed", flush=True)
+    else:
+        print(_next_command("watch", args.cache_dir, agent, reply["cursor"] or "none", args.all_traffic), flush=True)
+    return 0
+
+
 def cmd_watch(parser, args) -> int:
     agent = _agent_arg(parser, args.agent)
     since = args.since.strip()
@@ -3134,6 +3266,7 @@ def cmd_status(parser, args) -> int:
         "Messages: %d in RAM (%d not in the log yet), %d in total. Log: %s, %s."
         % (reply["messages_in_ram"], reply["unwritten"], reply["total_messages"], reply["log"], _mib(reply["log_bytes"]))
     )
+    _say("Listening: %s" % (", ".join(reply.get("listening") or ()) or "nobody"))
     last = reply.get("last_write")
     if last:
         _say("Last write: %s by %s (%s, %d messages)." % (last["utc"], last["by"], last["reason"], last["messages"]))
@@ -3544,6 +3677,7 @@ def cmd_serve(parser, args) -> int:
                 "A post of type message may be %s with its header, any other post %s. Larger content belongs in a file, and the post names its path."
                 % (_kib(daemon.max_chat), _kib(daemon.store.max_message))
             )
+            _say("An agent connects with: mailcache.py join --cache-dir %s --agent <its-id>" % _path_arg(args.cache_dir))
             if daemon.memory is None:
                 _say("No keeper process, because %s. If this daemon is killed, the messages not yet written are lost." % daemon.no_keeper)
             codec = daemon.log.codec
@@ -3612,6 +3746,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Accepted so that a post_message.py command line works unchanged. The daemon made this check when it started.",
     )
+
+    join = add("join", cmd_join, "Start or resume a session: the contract, what you have not been delivered, and the watch command to arm.")
+    join.add_argument("--agent", required=True, help="Unique lowercase writer ID for this session.")
+    join.add_argument("--resume", action="store_true", help="This session is coming back (after a compaction or restart) and its watcher may still be armed.")
+    join.add_argument("--all-traffic", action="store_true", help="Also messages addressed to other agents (for a coordinator or the owner).")
 
     watch = add("watch", cmd_watch, "Wait until a peer posts to you, then print a headline per message, the text if it is short, and exit 0.")
     watch.add_argument("--agent", required=True, help="Unique lowercase writer ID for this session.")
