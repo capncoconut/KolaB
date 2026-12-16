@@ -1173,6 +1173,8 @@ _LOG_TITLE = (
 )
 _MAX_LISTED = 5000
 _MAX_IDS = 100  # how many messages one `read --id` may ask for
+INLINE_EACH = 2048  # a watcher is handed the text with its wake-up only if every message is at most this long,
+INLINE_TOTAL = 8192  # and all of them together at most this long. Otherwise it gets headlines and reads.
 
 
 _ALL_IS_NO_ID = "`all` is the address for everyone, so it cannot be a writer ID."
@@ -2310,16 +2312,31 @@ class Daemon:
             wrote = self._persist_now(agent or "owner", "manual")
             return dict(self._snapshot(), wrote=wrote)
 
-    def watch(self, conn, agent, since="", include_self=False, once=False, replace=False, all_traffic=False) -> None:
+    def watch(self, conn, agent, since="", include_self=False, once=False, replace=False, all_traffic=False, inline=False) -> None:
+        """Wait for a message for `agent`, tell the client, and return.
+
+        A client that asks for `inline` gets a headline per message, and the
+        text of all of them in the same answer when it is short. That text
+        counts as delivered, so such a watcher starts where this agent's cursor
+        is, even if its own `since` is older, and the cursor moves once the
+        answer has been sent. Text is sent only when nothing lies between the
+        cursor and the first message listed: a watcher armed before its agent
+        had read the message that woke it (since > cursor) lists, and leaves
+        the reading and the cursor to `read --since auto`.
+        """
         if not isinstance(agent, str) or not AGENT_ID_RE.match(agent):
             raise Refusal("rejected", "Invalid agent ID %r." % (agent,))
         if agent == "all":
             raise Refusal("rejected", _ALL_IS_NO_ID)
-        since = self._cursor(since)
+        auto = isinstance(since, str) and since.strip().lower() == "auto"
+        since = "" if auto else self._cursor(since)
+        from_cursor = inline or auto
         me = {"replaced": False}
+        payload = b""
         with self.cond:
             wrote = self._check_memory(agent)
             self.seen.add(agent)
+            start = max(since, self.cursors.get(agent, "")) if from_cursor else since
             if not once:
                 current = self.watchers.get(agent)
                 if current is not None:
@@ -2335,22 +2352,35 @@ class Daemon:
 
             wanted = self._deliverable(agent, include_self, "", all_traffic)
             older = []
-            if evicted_last and since < evicted_last:  # unread messages that already left RAM
-                older, _ = self._from_log(since, evicted_last, limit, wanted, None, False)
+            if evicted_last and start < evicted_last:  # unread messages that already left RAM
+                older, _ = self._from_log(start, evicted_last, limit, wanted, None, False)
             with self.cond:
                 while True:
                     store = self.store
-                    hot = [
-                        (store.ids[i], store.size(i), store.metas[i])
-                        for i in range(store.index_after(since), len(store))
-                        if wanted(store.ids[i], store.metas[i])
-                    ]
-                    found = [(msg_id, size, meta) for msg_id, size, _, meta in older] + hot
+                    cursor = self.cursors.get(agent, "")
+                    if from_cursor:
+                        start = max(since, cursor)  # a read may have moved the cursor while this watcher waited
+                    indexes = [i for i in range(store.index_after(start), len(store)) if wanted(store.ids[i], store.metas[i])]
+                    found = [(msg_id, size, meta) for msg_id, size, _, meta in older if msg_id > start]
+                    found += [(store.ids[i], store.size(i), store.metas[i]) for i in indexes]
                     if me["replaced"]:
                         event = {"event": "replaced"}
                     elif any(meta.reply != "fyi" for _, _, meta in found):  # an fyi waits for the next message that wakes
                         listed = found[:_MAX_LISTED]
-                        event = {"event": "messages", "messages": [{"id": i, "bytes": s} for i, s, _ in listed], "count": len(found)}
+                        event = {"event": "messages", "count": len(found)}
+                        if inline:
+                            event["messages"] = [self._headline(*item) for item in listed]
+                            event["inlined"] = (
+                                since <= cursor  # nothing between the cursor and this list is still unread
+                                and len(listed) == len(found)
+                                and store.evicted_last_id <= start  # and nothing after the cursor has left RAM
+                                and all(size <= INLINE_EACH for _, size, _ in listed)
+                                and sum(size for _, size, _ in listed) <= INLINE_TOTAL
+                            )
+                            if event["inlined"]:
+                                payload = b"".join(store.body(i) for i in indexes)
+                        else:
+                            event["messages"] = [{"id": i, "bytes": s} for i, s, _ in listed]
                     elif self.stopping:
                         event = {"event": "shutdown"}
                     elif once:
@@ -2361,7 +2391,10 @@ class Daemon:
                             return
                         continue
                     break
-            _send_frame(conn, dict(event, ok=True))
+            _send_frame(conn, dict(event, ok=True), payload)
+            if event.get("inlined"):
+                with self.cond:  # only now: a client that had gone away was handed nothing
+                    self._advance(agent, listed[-1][0])
         finally:
             with self.cond:
                 if self.watchers.get(agent) is me:
@@ -2553,6 +2586,7 @@ class Daemon:
                     once=bool(header.get("once")),
                     replace=bool(header.get("replace")),
                     all_traffic=bool(header.get("all_traffic")),
+                    inline=bool(header.get("inline")),
                 )
                 return
             reply, payload, after = self.dispatch(header.get("op"), header, body)
@@ -2886,6 +2920,28 @@ def _print_headlines(items) -> None:
     _emit(("\n".join(lines) + "\n").encode("utf-8"))
 
 
+_PLAIN_PATH_RE = re.compile(r"^[A-Za-z0-9_./:~+-]+$")
+
+
+def _next_command(command: str, cache_dir, agent: str, since: str, all_traffic: bool = False, more: str = "") -> str:
+    """The command to run next, spelled out, so that its reader has nothing to assemble.
+
+    The folder is the one this command was given, with forward slashes, which
+    every shell on Windows takes too.
+    """
+    where = Path(cache_dir).as_posix()
+    if not _PLAIN_PATH_RE.match(where):
+        where = '"%s"' % where
+    return "[mailcache] NEXT: mailcache.py %s --cache-dir %s --agent %s%s --since %s%s" % (
+        command,
+        where,
+        agent,
+        " --all-traffic" if all_traffic else "",
+        since,
+        more,
+    )
+
+
 def _one_line(text: str) -> str:
     """A header field is one line: a line break inside it would read as another header line."""
     return " ".join(text.split())
@@ -3004,6 +3060,7 @@ def cmd_watch(parser, args) -> int:
                     "once": args.once,
                     "replace": args.replace,
                     "all_traffic": args.all_traffic,
+                    "inline": not args.ids_only,
                 },
             )
             armed, _ = _recv_frame(conn, MIB)
@@ -3012,20 +3069,45 @@ def cmd_watch(parser, args) -> int:
             _note_write(armed)
             print("[mailcache] Armed agent=%s since=%s" % (agent, since or "<none>"), flush=True)
             conn.settimeout(None)
-            event, _ = _recv_frame(conn, 64 * MIB)
+            event, payload = _recv_frame(conn, 64 * MIB)
+            if event.get("inlined"):
+                # The daemon notes the delivery and then closes the connection. Waiting for
+                # that means a `read --since auto` after this command does not repeat the text.
+                conn.settimeout(5.0)
+                try:
+                    conn.recv(1)
+                except OSError:
+                    pass
     except (OSError, EOFError, ValueError, struct.error):
         raise CliError(EXIT_UNAVAILABLE, "The mailcache daemon went away while watching. Stop watching and tell the human owner.")
     kind = event.get("event")
     if kind == "messages":
         listed = event["messages"]
-        print("[mailcache] NEW_MESSAGES_COUNT=%d OBSERVED_CURSOR=%s" % (event["count"], listed[-1]["id"]), flush=True)
-        for item in listed:
-            print("MSG: %s BYTES: %d" % (item["id"], item["bytes"]), flush=True)
-        if args.print_body:
+        newest = listed[-1]["id"]
+        print("[mailcache] NEW_MESSAGES_COUNT=%d OBSERVED_CURSOR=%s" % (event["count"], newest), flush=True)
+        if args.ids_only:
+            for item in listed:
+                print("MSG: %s BYTES: %d" % (item["id"], item["bytes"]), flush=True)
+            if args.print_body:
+                reply, payload = call(
+                    args.cache_dir, "read", agent=agent, since=since, include_self=args.include_self, all_traffic=args.all_traffic
+                )
+                _print_messages(reply, payload)
+            return 0
+        _print_headlines(listed)
+        delivered = bool(event.get("inlined"))
+        if delivered:
+            _print_messages({"messages": listed}, payload)
+        elif args.print_body:
+            # From the cursor, not from --since: a watcher may have been armed past a message that was never read.
             reply, payload = call(
-                args.cache_dir, "read", agent=agent, since=since, include_self=args.include_self, all_traffic=args.all_traffic
+                args.cache_dir, "read", agent=agent, since="auto", include_self=args.include_self, all_traffic=args.all_traffic
             )
             _print_messages(reply, payload)
+            delivered = not reply["truncated"]
+        if not delivered:
+            print(_next_command("read", args.cache_dir, agent, "auto", args.all_traffic), flush=True)
+        print(_next_command("watch", args.cache_dir, agent, newest, args.all_traffic), flush=True)
         return 0
     if kind == "none":
         return EXIT_NONE
@@ -3531,11 +3613,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Accepted so that a post_message.py command line works unchanged. The daemon made this check when it started.",
     )
 
-    watch = add("watch", cmd_watch, "Wait until a peer posts, then print the new message IDs and exit 0.")
+    watch = add("watch", cmd_watch, "Wait until a peer posts to you, then print a headline per message, the text if it is short, and exit 0.")
     watch.add_argument("--agent", required=True, help="Unique lowercase writer ID for this session.")
-    watch.add_argument("--since", default="", help="Only report messages after this ID.")
+    watch.add_argument("--since", default="", help="Only report messages after this ID; auto starts where the daemon last delivered to you.")
     watch.add_argument("--include-self", action="store_true", help="Also wake on your own messages.")
-    watch.add_argument("--print-body", action="store_true", help="Also print the message text (never executed).")
+    watch.add_argument("--print-body", action="store_true", help="Print the message text even when it is too long to come with the wake-up (never executed).")
+    watch.add_argument("--ids-only", action="store_true", help="List IDs and sizes only, from --since, and move no cursor.")
     watch.add_argument("--once", action="store_true", help="Check once and exit (0 if messages found, 1 if none).")
     watch.add_argument("--replace", action="store_true", help="Take over from a watcher already running for this agent.")
     watch.add_argument("--all-traffic", action="store_true", help="Also messages addressed to other agents (for a coordinator or the owner).")

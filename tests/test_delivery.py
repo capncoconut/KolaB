@@ -587,5 +587,134 @@ class Cursors(InProcess):
         self.assertEqual(self.ids(second.read(agent="b", since="auto")), [new])
 
 
+class WakeUp(InProcess):
+    def listed(self, event) -> list:
+        return [item["id"] for item in event["messages"]]
+
+    def test_small_messages_arrive_with_the_wake(self):
+        daemon = self.daemon()
+        one = self.send(daemon, "a", "b", body="one", subject="first", reply="yes", blocking="yes")
+        two = self.send(daemon, "a", "b,c", body="two")
+        event, payload = self.watch_once(daemon, "b", inline=True)
+        self.assertTrue(event["inlined"])
+        self.assertEqual(payload, text("a", "b", body="one", subject="first", reply="yes", blocking="yes") + text("a", "b,c", body="two"))
+        self.assertEqual(
+            event["messages"],
+            [
+                {"id": one, "bytes": len(payload) - len(text("a", "b,c", body="two")), "from": "a", "to": "b", "reply": "blocking", "subject": "first"},
+                {"id": two, "bytes": len(text("a", "b,c", body="two")), "from": "a", "to": "b,c", "reply": "no", "subject": "s"},
+            ],
+        )
+        self.assertEqual(daemon.cursors["b"], two)
+
+    def test_a_message_to_all_says_so_in_its_headline(self):
+        daemon = self.daemon()
+        self.send(daemon, "a", "all")
+        self.assertEqual(self.watch_once(daemon, "b", inline=True)[0]["messages"][0]["to"], "all")
+
+    def test_one_large_message_inlines_none(self):
+        daemon = self.daemon()
+        small = self.send(daemon, "a", "b")
+        big = self.send(daemon, "a", "b", body="x" * 2049)
+        event, payload = self.watch_once(daemon, "b", inline=True)
+        self.assertEqual((self.listed(event), event["inlined"], payload), ([small, big], False, b""))
+        self.assertNotIn("b", daemon.cursors)
+
+    def test_exactly_2_kib_is_inlined_and_one_byte_more_is_not(self):
+        room = 2048 - len(text("a", "b", body=""))
+        for extra, inlined in ((0, True), (1, False)):
+            with self.subTest(extra=extra):
+                daemon = mc.Daemon(self.dir / str(extra), capacity=1 << 20, max_message=64 * KB, checkpoint_s=0, follow_up=lambda argv: None)
+                daemon.open()
+                self.addCleanup(self.wait_idle, daemon)
+                daemon.post("a", "message", text("a", "b", body="x" * (room + extra)))
+                self.assertEqual(self.watch_once(daemon, "b", inline=True)[0]["inlined"], inlined)
+
+    def test_more_than_8_kib_together_inlines_none(self):
+        daemon = self.daemon()
+        for _ in range(4):
+            self.send(daemon, "a", "b", body="x" * 1900)
+        self.assertTrue(self.watch_once(daemon, "c", all_traffic=True, inline=True)[0]["inlined"])  # 4 messages: under 8 KiB
+        self.send(daemon, "a", "b", body="x" * 1900)
+        event, payload = self.watch_once(daemon, "b", inline=True)
+        self.assertEqual((len(event["messages"]), event["inlined"], payload), (5, False, b""))
+
+    def test_arming_before_reading_loses_nothing(self):
+        daemon = self.daemon()
+        seen = self.send(daemon, "a", "b")
+        daemon.read(agent="b", since="auto")
+        big = self.send(daemon, "a", "b", body="x" * 3000)
+        event, _ = self.watch_once(daemon, "b", since=seen, inline=True)
+        self.assertEqual((self.listed(event), event["inlined"]), ([big], False))
+        # The agent arms its next watcher before it reads, as the tool notes tell it to.
+        small = self.send(daemon, "a", "b", body="small")
+        event, payload = self.watch_once(daemon, "b", since=big, inline=True)
+        self.assertEqual((self.listed(event), event["inlined"], payload), ([small], False, b""))
+        self.assertEqual(self.ids(daemon.read(agent="b", since="auto")), [big, small])
+
+    def test_a_watcher_does_not_list_what_a_read_already_delivered(self):
+        daemon = self.daemon()
+        first, second = self.send(daemon, "a", "b"), self.send(daemon, "a", "b")
+        daemon.read(agent="b", since="auto")
+        self.assertEqual(self.watch_once(daemon, "b", since=first, inline=True)[0]["event"], "none")
+        self.assertEqual(self.listed(self.watch_once(daemon, "b", since=first)[0]), [second])  # today's watcher: from its own --since
+
+    def test_auto_starts_a_watcher_at_the_cursor(self):
+        daemon = self.daemon()
+        self.send(daemon, "a", "b")
+        daemon.read(agent="b", since="auto")
+        second = self.send(daemon, "a", "b")
+        event, _ = self.watch_once(daemon, "b", since="auto", inline=True)
+        self.assertEqual((self.listed(event), event["inlined"]), ([second], True))
+
+    def test_a_client_that_did_not_ask_gets_todays_event(self):
+        daemon = self.daemon()
+        sent = self.send(daemon, "a", "b")
+        event, payload = self.watch_once(daemon, "b")
+        self.assertEqual(event, {"ok": True, "event": "messages", "messages": [{"id": sent, "bytes": len(text("a", "b"))}], "count": 1})
+        self.assertEqual(payload, b"")
+        self.assertNotIn("b", daemon.cursors)
+
+    def test_an_fyi_is_inlined_with_the_message_that_wakes(self):
+        daemon = self.daemon()
+        note = self.send(daemon, "a", "b", fyi=True, subject="ack")
+        real = self.send(daemon, "a", "b")
+        event, payload = self.watch_once(daemon, "b", inline=True)
+        self.assertEqual((self.listed(event), event["inlined"]), ([note, real], True))
+        self.assertEqual(event["messages"][0]["reply"], "fyi")
+        self.assertTrue(payload.startswith(b"# a to b (fyi): ack\n"))
+
+    def test_messages_that_left_ram_are_listed_but_not_inlined(self):
+        daemon = self.daemon()
+        old = self.send(daemon, "a", "b")
+        self.to_the_log(daemon)
+        new = self.send(daemon, "a", "b")
+        event, payload = self.watch_once(daemon, "b", inline=True)
+        self.assertEqual((self.listed(event), event["inlined"], payload), ([old, new], False, b""))
+        self.assertEqual(event["messages"][0]["subject"], "s")
+
+    def test_a_waiting_watcher_inlines_and_then_moves_the_cursor(self):
+        daemon = self.daemon()
+        ours = self.waiting_watcher(daemon, "b", inline=True)
+        sent = self.send(daemon, "a", "b", body="hello")
+        event, payload = mc._recv_frame(ours, 64 * mc.MIB)
+        self.assertEqual((event["inlined"], payload), (True, text("a", "b", body="hello")))
+        deadline = time.monotonic() + 10
+        while daemon.cursors.get("b") != sent:
+            self.assertLess(time.monotonic(), deadline, "the cursor never moved")
+            time.sleep(0.01)
+
+    def test_the_next_command_is_spelled_out(self):
+        self.assertEqual(
+            mc._next_command("watch", Path("C:/a/.cache"), "b", "X"),
+            "[mailcache] NEXT: mailcache.py watch --cache-dir C:/a/.cache --agent b --since X",
+        )
+        self.assertEqual(
+            mc._next_command("read", Path("C:/a b/.cache"), "b", "auto", all_traffic=True),
+            '[mailcache] NEXT: mailcache.py read --cache-dir "C:/a b/.cache" --agent b --all-traffic --since auto',
+        )
+        self.assertTrue(mc._next_command("read", Path("C:/a/.cache"), "b", "none", more=" --headlines").endswith(" --agent b --since none --headlines"))
+
+
 if __name__ == "__main__":
     unittest.main()
