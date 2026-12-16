@@ -25,7 +25,7 @@ AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 MAX_CHAT_BYTES = 4 * 1024  # type `message`
 MAX_MESSAGE_BYTES = 16 * 1024  # every other type
 # Files that mailcache.py keeps in a mailbox it owns (duplicated in watch_mailbox.py).
-DAEMON_MAILBOX_MARKERS = ("mailcache.json", "parallel.md", "parallel.md.tar.zst", "parallel.md.tar.xz", "parallel.md.next")
+DAEMON_MAILBOX_MARKERS = ("mailcache.json", "parallel.md", "parallel.md.tar.zst", "parallel.md.tar.xz", "parallel.md.next", "parallel.md.index")
 
 
 def _refuse_daemon_mailbox(cache_dir: Path) -> None:

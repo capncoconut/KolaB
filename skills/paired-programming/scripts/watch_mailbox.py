@@ -30,7 +30,7 @@ from pathlib import Path
 TIMESTAMP_MD_RE = re.compile(r"^\d{8}T\d{6}Z-[a-z0-9_-]+-[a-z0-9_-]+\.md$")
 AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 # Files that mailcache.py keeps in a mailbox it owns (duplicated in post_message.py).
-DAEMON_MAILBOX_MARKERS = ("mailcache.json", "parallel.md", "parallel.md.tar.zst", "parallel.md.tar.xz", "parallel.md.next")
+DAEMON_MAILBOX_MARKERS = ("mailcache.json", "parallel.md", "parallel.md.tar.zst", "parallel.md.tar.xz", "parallel.md.next", "parallel.md.index")
 
 
 def _refuse_daemon_mailbox(cache_dir: Path) -> None:
