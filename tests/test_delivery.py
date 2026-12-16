@@ -240,5 +240,109 @@ class StoreKeepsTheParsedFields(unittest.TestCase):
         self.assertEqual(store.metas[0].to, ())
 
 
+class Addressing(InProcess):
+    def watch_once(self, daemon, agent, **kw):
+        """What a watcher that checks once and leaves is told: (event, payload)."""
+        ours, theirs = socket.socketpair()
+        try:
+            daemon.watch(theirs, agent, once=True, **kw)
+            mc._recv_frame(ours, mc.MIB)  # "armed"
+            return mc._recv_frame(ours, 64 * mc.MIB)
+        finally:
+            ours.close()
+            theirs.close()
+
+    def test_a_message_to_b_is_not_read_by_c(self):
+        daemon = self.daemon()
+        sent = self.send(daemon, "a", "b")
+        self.assertEqual(self.ids(daemon.read(agent="c")), [])
+        self.assertEqual(self.ids(daemon.read(agent="b")), [sent])
+
+    def test_all_traffic_reads_it_anyway(self):
+        daemon = self.daemon()
+        sent = self.send(daemon, "a", "b")
+        self.assertEqual(self.ids(daemon.read(agent="c", all_traffic=True)), [sent])
+
+    def test_a_message_to_several_reaches_each_of_them_and_nobody_else(self):
+        daemon = self.daemon()
+        sent = self.send(daemon, "a", "b,c")
+        self.assertEqual(self.ids(daemon.read(agent="b")), [sent])
+        self.assertEqual(self.ids(daemon.read(agent="c")), [sent])
+        self.assertEqual(self.ids(daemon.read(agent="d")), [])
+
+    def test_a_message_to_all_and_text_without_a_header_reach_everyone(self):
+        daemon = self.daemon()
+        first = self.send(daemon, "a", "all")
+        second = daemon.post("a", "message", b"bare text")["id"]
+        self.assertEqual(self.ids(daemon.read(agent="d")), [first, second])
+
+    def test_a_reader_without_a_name_sees_everything(self):
+        daemon = self.daemon()
+        sent = self.send(daemon, "a", "b")
+        self.assertEqual(self.ids(daemon.read()), [sent])
+
+    def test_a_message_to_b_does_not_wake_c(self):
+        daemon = self.daemon()
+        sent = self.send(daemon, "a", "b")
+        self.assertEqual(self.watch_once(daemon, "c")[0]["event"], "none")
+        event, _ = self.watch_once(daemon, "b")
+        self.assertEqual((event["event"], [item["id"] for item in event["messages"]]), ("messages", [sent]))
+        self.assertEqual(self.watch_once(daemon, "c", all_traffic=True)[0]["event"], "messages")
+
+    def test_your_own_messages_are_found_by_from_whatever_the_address(self):
+        daemon = self.daemon()
+        self.send(daemon, "a", "all")
+        mine = self.send(daemon, "a", "b")
+        self.assertEqual(self.ids(daemon.read(agent="a", only_from="a", last=1)), [mine])
+
+    def test_from_another_agent_still_respects_the_address(self):
+        daemon = self.daemon()
+        sent = self.send(daemon, "a", "b")
+        self.assertEqual(self.ids(daemon.read(agent="c", only_from="a")), [])
+        self.assertEqual(self.ids(daemon.read(agent="c", only_from="a", all_traffic=True)), [sent])
+        self.assertEqual(self.ids(daemon.read(agent="b", only_from="a")), [sent])
+
+    def test_an_addressed_message_that_left_ram_is_still_filtered(self):
+        daemon = self.daemon()
+        sent = self.send(daemon, "a", "b")
+        self.to_the_log(daemon)
+        self.assertEqual(len(daemon.store), 0)
+        self.assertEqual(self.ids(daemon.read(agent="c")), [])
+        self.assertEqual(self.ids(daemon.read(agent="b")), [sent])
+        self.assertEqual(self.watch_once(daemon, "c")[0]["event"], "none")
+        self.assertEqual(self.watch_once(daemon, "b")[0]["event"], "messages")
+
+    def test_a_post_with_a_bad_list_is_refused(self):
+        daemon = self.daemon()
+        with self.assertRaises(mc.Refusal) as refused:
+            daemon.post("a", "message", b"# a to b c: x\n")
+        self.assertEqual(refused.exception.kind, "rejected")
+        self.assertEqual((len(daemon.store), daemon.total), (0, 0))
+
+    def test_a_recipient_never_seen_is_reported(self):
+        daemon = self.daemon()
+        self.assertEqual(daemon.post("a", "message", text("a", "zed,a"))["unknown"], ["zed"])
+        daemon.read(agent="zed")
+        self.assertEqual(daemon.post("a", "message", text("a", "zed"))["unknown"], [])
+        self.assertEqual(daemon.post("a", "message", text("a", "all"))["unknown"], [])
+
+    def test_a_writer_found_in_the_log_at_startup_counts_as_seen(self):
+        first = self.daemon()
+        self.send(first, "zed", "all")
+        first.shutdown("test")
+        second = self.daemon()
+        self.assertEqual(second.post("a", "message", text("a", "zed"))["unknown"], [])
+
+    def test_all_is_not_a_writer_id(self):
+        daemon = self.daemon()
+        with self.assertRaises(mc.Refusal) as refused:
+            daemon.post("all", "message", b"x")
+        self.assertEqual(refused.exception.kind, "rejected")
+        with self.assertRaises(mc.Refusal):
+            self.watch_once(daemon, "all")
+        with self.assertRaises(mc.Refusal):
+            daemon.dispatch("read", {"agent": "all"}, b"")
+
+
 if __name__ == "__main__":
     unittest.main()

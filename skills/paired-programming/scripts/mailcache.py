@@ -1174,6 +1174,9 @@ _LOG_TITLE = (
 _MAX_LISTED = 5000
 
 
+_ALL_IS_NO_ID = "`all` is the address for everyone, so it cannot be a writer ID."
+
+
 class Refusal(Exception):
     """A request the daemon answers with an error instead of a result."""
 
@@ -1638,6 +1641,7 @@ class Daemon:
         self.total = 0
         self.verified_size = 0  # bytes of the compressed log known to be complete
         self.watchers: dict = {}
+        self.seen: set = set()  # agents that have posted, read, joined or watched: a recipient not among them may be a typing mistake
         self.state_path = self.cache_dir / STATE_NAME
         self._signal = ""
         self._console_handler = None
@@ -1656,6 +1660,7 @@ class Daemon:
         for msg_id, body in self.log.records():
             self.total += 1
             last_id = msg_id
+            self.seen.add(sender_of(msg_id))
             kept.append((msg_id, body))
             held += len(body) + RECORD_OVERHEAD
             while held > self.keep_bytes:
@@ -2046,8 +2051,11 @@ class Daemon:
             raise Refusal("rejected", "Invalid message type %r." % (msg_type,))
         if not body:
             raise Refusal("rejected", "Empty message.")
+        if sender == "all":
+            raise Refusal("rejected", _ALL_IS_NO_ID)
         if len(body) > self.store.max_message:
             raise Refusal("rejected", _too_large_text(len(body), self.store.max_message))
+        meta = parse_meta(sender, body, strict=True)  # refuses a first line that fails to address the message
         with self.cond:
             if self.stopping:
                 raise Refusal("unavailable", "The mailcache is shutting down; nothing was posted.")
@@ -2078,7 +2086,9 @@ class Daemon:
             if self.unwritten_since is None:
                 self.unwritten_since = time.monotonic()
             self.cond.notify_all()
-            return dict(self._snapshot(), id=msg_id, wrote=wrote)
+            self.seen.add(sender)
+            unknown = [name for name in meta.to if name not in self.seen]
+            return dict(self._snapshot(), id=msg_id, wrote=wrote, unknown=unknown)
 
     def _from_log(self, since: str, upto_id: str, limit: int, wanted, last, with_bodies: bool):
         """Messages that are no longer in RAM: ids in (since, upto_id] from the compressed log."""
@@ -2088,14 +2098,31 @@ class Daemon:
         for msg_id, body in self.log.records(limit=limit):
             if msg_id > upto_id:
                 break
-            if msg_id <= since or not wanted(msg_id):
+            if msg_id <= since:
+                continue
+            meta = parse_meta(sender_of(msg_id), body)
+            if not wanted(msg_id, meta):
                 continue
             if last is None and found and (held + len(body) > self.read_budget or len(found) >= _MAX_LISTED):
                 truncated = True
                 break
-            found.append((msg_id, len(body), body if with_bodies else b""))
+            found.append((msg_id, len(body), body if with_bodies else b"", meta))
             held += len(body)
         return list(found), truncated
+
+    @staticmethod
+    def _deliverable(agent="", include_self=False, only_from="", all_traffic=False):
+        """The test a message has to pass to be handed to `agent`: wanted(id, meta)."""
+
+        def wanted(msg_id: str, meta: Meta) -> bool:
+            sender = sender_of(msg_id)
+            if only_from and sender != only_from:
+                return False
+            if agent and sender == agent:
+                return include_self or bool(only_from)  # your own messages: only when you ask for them
+            return all_traffic or not agent or not meta.to or agent in meta.to
+
+        return wanted
 
     @staticmethod
     def _cursor(since) -> str:
@@ -2113,21 +2140,17 @@ class Daemon:
             )
         return text
 
-    def read(self, agent="", since="", include_self=False, only_from="", last=None, with_bodies=True) -> dict:
+    def read(self, agent="", since="", include_self=False, only_from="", last=None, with_bodies=True, all_traffic=False) -> dict:
         if last is not None and (not isinstance(last, int) or last < 1):
             raise Refusal("rejected", "--last needs a positive number.")
         since = self._cursor(since)
-
-        def wanted(msg_id: str) -> bool:
-            sender = sender_of(msg_id)
-            if only_from:
-                return sender == only_from
-            return include_self or not agent or sender != agent
-
+        wanted = self._deliverable(agent, include_self, only_from, all_traffic)
         with self.cond:
             wrote = self._check_memory(agent) if agent else None
+            if agent:
+                self.seen.add(agent)
             store = self.store
-            indexes = [i for i in range(store.index_after(since), len(store)) if wanted(store.ids[i])]
+            indexes = [i for i in range(store.index_after(since), len(store)) if wanted(store.ids[i], store.metas[i])]
             if last is not None:
                 indexes = indexes[-last:]
             hot = []
@@ -2138,7 +2161,7 @@ class Daemon:
                 if last is None and hot and (held + size > self.read_budget or len(hot) >= _MAX_LISTED):
                     hot_truncated = True
                     break
-                hot.append((store.ids[index], size, store.body(index) if with_bodies else b""))
+                hot.append((store.ids[index], size, store.body(index) if with_bodies else b"", store.metas[index]))
                 held += size
             evicted_last = store.evicted_last_id
             limit = self.verified_size
@@ -2160,20 +2183,23 @@ class Daemon:
                     break
                 items.append(item)
                 held += item[1]
-        return dict(snapshot, wrote=wrote, items=items, truncated=truncated)
+        return dict(snapshot, wrote=wrote, items=[item[:3] for item in items], metas=[item[3] for item in items], truncated=truncated)
 
     def flush(self, agent: str = "") -> dict:
         with self.cond:
             wrote = self._persist_now(agent or "owner", "manual")
             return dict(self._snapshot(), wrote=wrote)
 
-    def watch(self, conn, agent, since="", include_self=False, once=False, replace=False) -> None:
+    def watch(self, conn, agent, since="", include_self=False, once=False, replace=False, all_traffic=False) -> None:
         if not isinstance(agent, str) or not AGENT_ID_RE.match(agent):
             raise Refusal("rejected", "Invalid agent ID %r." % (agent,))
+        if agent == "all":
+            raise Refusal("rejected", _ALL_IS_NO_ID)
         since = self._cursor(since)
         me = {"replaced": False}
         with self.cond:
             wrote = self._check_memory(agent)
+            self.seen.add(agent)
             if not once:
                 current = self.watchers.get(agent)
                 if current is not None:
@@ -2187,9 +2213,7 @@ class Daemon:
         try:
             _send_frame(conn, {"ok": True, "event": "armed", "wrote": wrote, "log": self.log.archive.name})
 
-            def wanted(msg_id: str) -> bool:
-                return include_self or sender_of(msg_id) != agent
-
+            wanted = self._deliverable(agent, include_self, "", all_traffic)
             older = []
             if evicted_last and since < evicted_last:  # unread messages that already left RAM
                 older, _ = self._from_log(since, evicted_last, limit, wanted, None, False)
@@ -2199,9 +2223,9 @@ class Daemon:
                     hot = [
                         (store.ids[i], store.size(i))
                         for i in range(store.index_after(since), len(store))
-                        if wanted(store.ids[i])
+                        if wanted(store.ids[i], store.metas[i])
                     ]
-                    found = [(msg_id, size) for msg_id, size, _ in older] + hot
+                    found = [item[:2] for item in older] + hot
                     if me["replaced"]:
                         event = {"event": "replaced"}
                     elif found:
@@ -2360,6 +2384,8 @@ class Daemon:
         agent = header.get("agent") or ""
         if not isinstance(agent, str) or (agent and not AGENT_ID_RE.match(agent)):
             raise Refusal("rejected", "Invalid agent ID %r." % (agent,))
+        if agent == "all":
+            raise Refusal("rejected", _ALL_IS_NO_ID)
         if op == "ping":
             return {"pid": os.getpid()}, b"", None
         if op == "status":
@@ -2376,8 +2402,10 @@ class Daemon:
                 only_from=str(header.get("only_from") or ""),
                 last=header.get("last"),
                 with_bodies=not header.get("ids_only"),
+                all_traffic=bool(header.get("all_traffic")),
             )
             items = result.pop("items")
+            result.pop("metas")
             result["messages"] = [{"id": msg_id, "bytes": size} for msg_id, size, _ in items]
             return result, b"".join(text for _, _, text in items), None
         if op == "stop":
@@ -2403,6 +2431,7 @@ class Daemon:
                     include_self=bool(header.get("include_self")),
                     once=bool(header.get("once")),
                     replace=bool(header.get("replace")),
+                    all_traffic=bool(header.get("all_traffic")),
                 )
                 return
             reply, payload, after = self.dispatch(header.get("op"), header, body)
@@ -2700,7 +2729,17 @@ def _agent_arg(parser, value: str) -> str:
     agent = value.strip().lower()
     if not AGENT_ID_RE.match(agent):
         parser.error("Invalid agent ID %r; use lowercase letters, digits, hyphens, or underscores." % value)
+    if agent == "all":
+        parser.error(_ALL_IS_NO_ID)
     return agent
+
+
+def _recipients(parser, value: str) -> str:
+    """--to as it is written into the first line: `all`, or agent IDs separated by commas."""
+    names = recipients_of(_one_line(value).lower())
+    if names is None:
+        parser.error("--to takes all, one agent ID, or several separated by commas (claude,neon); got %r." % value)
+    return ",".join(names) or "all"
 
 
 def _print_messages(reply: dict, payload: bytes) -> None:
@@ -2721,6 +2760,7 @@ def _one_line(text: str) -> str:
 
 def cmd_post(parser, args) -> int:
     sender = _agent_arg(parser, args.sender)
+    recipients = _recipients(parser, args.recipient)
     if (args.body is None) == (args.body_file is None):
         parser.error("Provide exactly one of --body or --body-file.")
     body_text = args.body
@@ -2730,7 +2770,7 @@ def cmd_post(parser, args) -> int:
         except (OSError, ValueError) as exc:
             raise CliError(EXIT_REJECTED, "Nothing was posted: --body-file %s could not be read as UTF-8 text (%s)." % (args.body_file, exc))
     lines = [
-        "# %s to %s: %s" % (sender, _one_line(args.recipient), _one_line(args.subject)),
+        "# %s to %s: %s" % (sender, recipients, _one_line(args.subject)),
         "",
         "- **Repo / branch:** %s" % _one_line(args.repo_state),
         "- **Read through:** `%s`" % _one_line(args.read_through),
@@ -2746,6 +2786,11 @@ def cmd_post(parser, args) -> int:
         raise CliError(EXIT_REJECTED, _too_large_text(len(content), limit))
     reply, _ = call(args.cache_dir, "post", content, sender=sender, type=args.msg_type)
     _note_write(reply)
+    for name in reply.get("unknown") or ():
+        _note(
+            "Recipient %s has never connected to this mailbox. The message waits for it. "
+            "If the ID is a typing mistake, post again to the right one." % name
+        )
     print(reply["id"], flush=True)
     return 0
 
@@ -2761,6 +2806,7 @@ def cmd_read(parser, args) -> int:
         only_from=args.only_from.strip().lower(),
         last=args.last,
         ids_only=args.ids_only,
+        all_traffic=args.all_traffic,
     )
     _note_write(reply)
     items = reply["messages"]
@@ -2796,6 +2842,7 @@ def cmd_watch(parser, args) -> int:
                     "include_self": args.include_self,
                     "once": args.once,
                     "replace": args.replace,
+                    "all_traffic": args.all_traffic,
                 },
             )
             armed, _ = _recv_frame(conn, MIB)
@@ -2814,7 +2861,9 @@ def cmd_watch(parser, args) -> int:
         for item in listed:
             print("MSG: %s BYTES: %d" % (item["id"], item["bytes"]), flush=True)
         if args.print_body:
-            reply, payload = call(args.cache_dir, "read", agent=agent, since=since, include_self=args.include_self)
+            reply, payload = call(
+                args.cache_dir, "read", agent=agent, since=since, include_self=args.include_self, all_traffic=args.all_traffic
+            )
             _print_messages(reply, payload)
         return 0
     if kind == "none":
@@ -3285,7 +3334,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     post = add("post", cmd_post, "Post one message.")
     post.add_argument("--from", dest="sender", required=True, help="Unique lowercase writer ID for this session.")
-    post.add_argument("--to", dest="recipient", required=True, help="Recipient agent ID or 'all'.")
+    post.add_argument("--to", dest="recipient", required=True, help="Who it is for: all, one agent ID, or several separated by commas.")
     post.add_argument("--type", dest="msg_type", choices=VALID_TYPES, default="message")
     post.add_argument("--subject", required=True, help="One-line subject.")
     post.add_argument("--repo-state", required=True, help="e.g. 'myrepo feat/foo at abc1234 (clean)'.")
@@ -3307,6 +3356,7 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--print-body", action="store_true", help="Also print the message text (never executed).")
     watch.add_argument("--once", action="store_true", help="Check once and exit (0 if messages found, 1 if none).")
     watch.add_argument("--replace", action="store_true", help="Take over from a watcher already running for this agent.")
+    watch.add_argument("--all-traffic", action="store_true", help="Also messages addressed to other agents (for a coordinator or the owner).")
 
     read = add("read", cmd_read, "Print messages after a cursor (exit 1 if there are none).")
     read.add_argument("--agent", required=True, help="Your writer ID; your own messages are skipped.")
@@ -3315,6 +3365,7 @@ def build_parser() -> argparse.ArgumentParser:
     read.add_argument("--from", dest="only_from", default="", help="Only messages written by this agent ID.")
     read.add_argument("--last", type=int, default=None, help="Only the newest N matching messages.")
     read.add_argument("--ids-only", action="store_true", help="List IDs and sizes without the text.")
+    read.add_argument("--all-traffic", action="store_true", help="Also messages addressed to other agents (for a coordinator or the owner).")
 
     status = add("status", cmd_status, "Check the available memory. With --agent, this check writes the log when it is due.")
     status.add_argument("--agent", default="", help="Your writer ID.")
