@@ -109,17 +109,19 @@ Today `watch` prints one line per message, `MSG: <id> BYTES: <n>`, and the agent
 - New default: each line becomes a headline, `MSG: <id> BYTES: <n> FROM: <a> TO: <b,c | all> REPLY: blocking | yes | no | fyi SUBJECT: <text>`. The line still starts as it does today.
 - A watcher lists what follows the later of its `--since` and the stored cursor, so it is never woken by a message that a `read` has already delivered.
 - The subject is one line, at most 80 characters, with ASCII control characters and ANSI escape sequences removed. Headlines are printed inside a block labelled as untrusted data, as `read` labels bodies.
-- When every listed message is at most 2 KiB, together they are at most 8 KiB, and nothing undelivered lies before the listing (the watcher's `--since` is not past the stored cursor), the bodies follow, each in the untrusted block that `read` prints today. Otherwise none are inlined and the agent runs `read`. A wake is either complete in itself or says that a `read` is needed. **(my call: the two sizes)**
+- When every listed message is at most 2 KiB, together they are at most 8 KiB, nothing undelivered lies before the listing (the watcher's `--since` is not past the stored cursor), and every message after the cursor is still in RAM, the bodies follow, each in the untrusted block that `read` prints today. The cursor moves once the answer has been sent, and `watch` exits only after the daemon has noted that, so a `read --since auto` that follows does not repeat the text. Otherwise none are inlined and the agent runs `read`. A wake is either complete in itself or says that a `read` is needed. **(my call: the two sizes)**
 - The notice ends with the exact commands to run next: when bodies were not inlined, `read --since auto` first; then the `watch` that arms the next watcher, with the newest listed ID as its `--since`. Either order is safe, because the `--since` of a `watch` never moves the stored cursor (6.5).
-- `watch --ids-only` prints exactly today's output.
-- Inside a block of untrusted text, a line that begins like the block's own border or like a `[mailcache]` line is printed with `(message text) ` in front of it, so a message cannot end its own block. When the output is a terminal, control characters in a body are printed as escapes.
+- `watch --ids-only` prints exactly today's output, from its own `--since`, and moves nothing.
+- `watch --print-body` still prints the text when it was too long to come with the wake. It reads from the stored cursor, not from the watcher's `--since`, so a watcher that was armed before its agent had read skips nothing.
+- Inside a block of untrusted text, a line that begins like the block's own border or like a `[mailcache]` line is printed with `(message text) ` in front of it, so a message cannot end its own block. A line begins after a line feed and after every other break a reader may split on: a bare carriage return, a form feed, U+2028 and the like. When the output is a terminal, control characters in a body are printed as escapes.
 - This changes a documented invariant ("the watchers print IDs only; bodies appear only with `--print-body` or `read`"). `CLAUDE.md` and section 2 of `paired.md` are reworded: watcher output may carry sender-chosen text, always labelled untrusted and never executed.
 
 ### 6.5 Cursors kept by the daemon
 
 - The daemon keeps one cursor per agent: the newest message whose body it has handed to that agent ("delivered through").
-- The cursor moves when bodies are delivered: by `read`, by `join`, and by a `watch` that inlined them. It does not move for headlines alone, for `read --id`, `read --last`, or `read --from`.
+- The cursor moves when bodies are delivered: by `read`, by `join`, and by a `watch` that inlined them. It does not move for headlines alone, for `read --id`, `read --last`, `read --from`, or `read --ids-only`.
 - After a complete `read` or `join` the cursor stands at the newest message in the mailbox, whoever that message is for; after a truncated one, at the newest message delivered. It never moves backwards and never past the newest message.
+- There is one cursor per agent, not one per view. `--all-traffic` therefore belongs on every command of a session or on none: a complete `read` without it puts the cursor past the mail of other agents, and a later `watch --all-traffic` starts after it (`read --since none --all-traffic` still shows it).
 - `--since auto` means that cursor. `join` always uses it, and the commands that `join` and `watch` print spell it out.
 - An explicit `--since <id>` on `read` works as today and, when it is newer than the stored cursor, becomes the stored cursor, so an agent can skip what it has seen only as headlines. The `--since` of a `watch` is the observed cursor of `paired.md` 2.3: it says where that watcher starts and never moves the stored cursor. An agent may therefore arm its next watcher before it reads, as the tool notes tell it to, without losing a message.
 - Leaving `--since` out still means from the first message, as it does today. Old startup blocks and the existing tests behave as they do now. When the daemon has no cursor for an agent, `auto` means the same.
@@ -148,7 +150,8 @@ An agent the daemon has no cursor for is new, and `join` does not hand it the hi
 
 - every message addressed to it by name is delivered in full (a peer may have written to it before it started, as `claude` did to `neon` in this session);
 - of the messages addressed to `all`, it gets the headlines of the newest 20 and a count of the older ones, with the command that lists them (`read --since none --headlines`);
-- its cursor is then set to the newest message.
+- its cursor is then set to the newest message;
+- if the messages addressed to it do not fit in one answer, the cursor stops at the newest one delivered, the headlines cover only what lies before it, and `read --since auto` delivers everything after it in full.
 
 A plain `read` by a new agent still starts at the first message (6.5). Only `join` shortens the history, and the new startup block names only `join`.
 
@@ -314,6 +317,17 @@ And one measurement for the owner, not a pass/fail test: replay a fixed script o
 3. A header counts only when its `<from>` is the real writer, so a Markdown title cannot be refused as a bad address (6.1). `all` cannot be a writer ID (6.2).
 4. The headline says `REPLY: blocking` for a request that blocks its sender (6.4), and `read --headlines` lists without bodies (6.5).
 5. The automated security review of the first commit found that a message could print a line that looks like the end of its own block, and that a writer name could add text to the log's segment comment. Both are closed in stage 0 (6.4).
+
+**Building stages 1 and 2 settled six more**, also in the text above:
+
+1. Bodies come with a wake only when every message after the cursor is still in RAM (6.4). A message that left RAM while the watcher waited is not in its list, and moving the cursor past it would skip it.
+2. The cursor of an inlined wake moves after the answer was sent, and `watch` waits for that before it exits (6.4).
+3. `watch --print-body` reads from the cursor, for the reason in point 1 of the planning list (6.4).
+4. One cursor per agent means `--all-traffic` is a property of the session (6.5).
+5. A new agent whose own mail does not fit in one answer (6.6).
+6. neon's review of `e1811e3` found that a border-like line after a bare carriage return was not marked on a pipe. Every line break is covered now (6.4).
+
+Two things wait for stage 3. Until the index exists, `join` finds no contract that has left RAM, and the count of older headlines for a new agent is made by reading the log.
 
 ## 12. Command contract for stages 1 and 2
 

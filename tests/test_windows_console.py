@@ -64,7 +64,7 @@ class RealConsole(unittest.TestCase):
         return proc
 
     def start_in_hidden_console(self):
-        proc = self.hidden_console("serve", "--cache-dir", str(self.cache), "--checkpoint-minutes", "0", "--capacity-mb", "1", "--max-message-kb", "64")
+        proc = self.hidden_console("serve", "--cache-dir", str(self.cache), "--checkpoint-minutes", "0", "--capacity-mb", "1", "--max-message-kb", "64", "--max-chat-kb", "64")
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             self.assertIsNone(proc.poll(), "daemon exited early")

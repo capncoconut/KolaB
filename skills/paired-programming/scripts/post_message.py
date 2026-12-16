@@ -6,6 +6,7 @@ Guarantees:
 - Takes the filename timestamp from the UTC system clock (`YYYYMMDDTHHMMSSZ`).
 - Uses exclusive creation (`open(..., "x")`) and advances by +1s on same-second collisions
   so an existing mailbox file is never overwritten.
+- Refuses a post that is too large (exit 65): bulk belongs in a file, and the post names its path.
 """
 
 from __future__ import annotations
@@ -19,6 +20,10 @@ from pathlib import Path
 
 VALID_TYPES = ("contract", "message", "handoff", "review", "study")
 AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
+# The largest post, header included. The same limits `mailcache.py serve` starts with; here no flag raises them,
+# because in file mode there is no process the human owner runs that could hold a setting.
+MAX_CHAT_BYTES = 4 * 1024  # type `message`
+MAX_MESSAGE_BYTES = 16 * 1024  # every other type
 # Files that mailcache.py keeps in a mailbox it owns (duplicated in watch_mailbox.py).
 DAEMON_MAILBOX_MARKERS = ("mailcache.json", "parallel.md", "parallel.md.tar.zst", "parallel.md.tar.xz", "parallel.md.next")
 
@@ -111,6 +116,17 @@ def main() -> int:
         lines.append(f"- **Blocking:** {args.blocking or 'no'}")
     lines.extend(["", body_text, ""])
     content = "\n".join(lines)
+    size = len(content.encode("utf-8"))
+    limit = MAX_CHAT_BYTES if args.msg_type == "message" else MAX_MESSAGE_BYTES
+    if size > limit:
+        print(
+            f"ERROR: No file was written: this {args.msg_type} is {size} bytes with its header, and a post of that type "
+            f"may be at most {limit // 1024} KiB. Put bulky tables, logs and raw output in your evidence/<attempt>/ "
+            "directory and post the path.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 65
 
     base_dt = datetime.now(timezone.utc)
     for offset_s in range(30):
