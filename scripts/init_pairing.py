@@ -40,12 +40,26 @@ def _install_skill(src_skill: Path, dst_skill: Path) -> None:
     shutil.copytree(src_skill, dst_skill)
 
 
+def _has_shared_mailbox_heading(text: str) -> bool:
+    in_fence = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if line == "## Shared Mailbox" or line.startswith("## Shared Mailbox "):
+            return True
+    return False
+
+
 def _upsert_rule(dest: Path, block: str) -> str:
     if not dest.exists():
         dest.write_text(block, encoding="utf-8", newline="\n")
         return "created"
     cur = dest.read_text(encoding="utf-8")
-    if "## Shared Mailbox" in cur:
+    if _has_shared_mailbox_heading(cur):
         return "unchanged (already contains Shared Mailbox block)"
     dest.write_text(cur.rstrip("\n") + "\n\n" + block, encoding="utf-8", newline="\n")
     return "appended"
