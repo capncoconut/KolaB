@@ -80,5 +80,46 @@ class AddressingCli(Case):
         self.assertEqual(self.status()["total_messages"], 0)
 
 
+class FyiCli(Case):
+    def test_post_fyi_needs_no_repo_state_and_no_body(self):
+        result = self.cli("post", "--from", "a", "--to", "b", "--fyi", "--subject", "ack")
+        self.assertEqual(result.returncode, 0, self.err(result))
+        ((_, body),) = self.read_all("b")
+        self.assertEqual(body, b"# a to b (fyi): ack\n")
+
+    def test_post_fyi_may_carry_a_repo_state_and_a_body(self):
+        result = self.cli("post", "--from", "a", "--to", "b", "--fyi", "--subject", "ack", "--repo-state", "r", "--body", "thanks")
+        self.assertEqual(result.returncode, 0, self.err(result))
+        ((_, body),) = self.read_all("b")
+        self.assertEqual(body, b"# a to b (fyi): ack\n\n- **Repo / branch:** r\n\nthanks\n")
+
+    def test_post_fyi_with_reply_yes_exits_65(self):
+        result = self.cli("post", "--from", "a", "--to", "b", "--fyi", "--subject", "ack", "--expecting-reply", "yes")
+        self.assertEqual(result.returncode, 65, self.err(result))
+        self.assertIn("fyi", self.err(result))
+        self.assertEqual(self.status()["total_messages"], 0)
+
+    def test_a_post_without_fyi_still_needs_repo_state_reply_and_body(self):
+        whole = ["--repo-state", "r", "--expecting-reply", "no", "--body", "x"]
+        for missing in (0, 2, 4):
+            args = whole[:missing] + whole[missing + 2 :]
+            result = self.cli("post", "--from", "a", "--to", "b", "--subject", "s", *args)
+            self.assertEqual(result.returncode, 2, (whole[missing], self.err(result)))
+            self.assertIn(whole[missing], self.err(result))
+        self.assertEqual(self.status()["total_messages"], 0)
+
+    def test_read_through_is_written_only_when_given(self):
+        self.cli("post", "--from", "a", "--to", "b", "--subject", "s", "--repo-state", "r", "--expecting-reply", "no", "--body", "x")
+        self.cli(*self.post_args(sender="a", to="b"))
+        without, given = [body for _, body in self.read_all("b")]
+        self.assertEqual(without, b"# a to b: s\n\n- **Repo / branch:** r\n- **Expecting reply:** no\n\nx\n")
+        self.assertEqual(given, b"# a to b: s\n\n- **Repo / branch:** r\n- **Read through:** `none`\n- **Expecting reply:** no\n\nx\n")
+
+    def test_an_fyi_does_not_wake_a_watcher_but_a_read_delivers_it(self):
+        self.cli("post", "--from", "a", "--to", "b", "--fyi", "--subject", "ack")
+        self.assertEqual(self.cli("watch", "--agent", "b", "--once").returncode, 1)
+        self.assertIn("# a to b (fyi): ack", self.out(self.cli("read", "--agent", "b")))
+
+
 if __name__ == "__main__":
     unittest.main()

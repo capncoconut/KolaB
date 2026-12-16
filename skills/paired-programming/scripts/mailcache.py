@@ -2221,16 +2221,16 @@ class Daemon:
                 while True:
                     store = self.store
                     hot = [
-                        (store.ids[i], store.size(i))
+                        (store.ids[i], store.size(i), store.metas[i])
                         for i in range(store.index_after(since), len(store))
                         if wanted(store.ids[i], store.metas[i])
                     ]
-                    found = [item[:2] for item in older] + hot
+                    found = [(msg_id, size, meta) for msg_id, size, _, meta in older] + hot
                     if me["replaced"]:
                         event = {"event": "replaced"}
-                    elif found:
+                    elif any(meta.reply != "fyi" for _, _, meta in found):  # an fyi waits for the next message that wakes
                         listed = found[:_MAX_LISTED]
-                        event = {"event": "messages", "messages": [{"id": i, "bytes": s} for i, s in listed], "count": len(found)}
+                        event = {"event": "messages", "messages": [{"id": i, "bytes": s} for i, s, _ in listed], "count": len(found)}
                     elif self.stopping:
                         event = {"event": "shutdown"}
                     elif once:
@@ -2761,25 +2761,43 @@ def _one_line(text: str) -> str:
 def cmd_post(parser, args) -> int:
     sender = _agent_arg(parser, args.sender)
     recipients = _recipients(parser, args.recipient)
-    if (args.body is None) == (args.body_file is None):
-        parser.error("Provide exactly one of --body or --body-file.")
-    body_text = args.body
+    if args.body is not None and args.body_file is not None:
+        parser.error("Provide only one of --body or --body-file.")
+    if args.fyi:
+        if args.expecting_reply == "yes":
+            raise CliError(EXIT_REJECTED, "Nothing was posted: an fyi message cannot expect a reply. Drop --fyi, or drop --expecting-reply yes.")
+    else:
+        missing = [
+            name
+            for name, value in (("--repo-state", args.repo_state), ("--expecting-reply", args.expecting_reply))
+            if value is None
+        ]
+        if args.body is None and args.body_file is None:
+            missing.append("--body or --body-file")
+        if missing:
+            parser.error("Without --fyi a post needs %s." % " and ".join(missing))
+    body_text = args.body or ""
     if args.body_file is not None:
         try:
             body_text = args.body_file.read_text(encoding="utf-8")
         except (OSError, ValueError) as exc:
             raise CliError(EXIT_REJECTED, "Nothing was posted: --body-file %s could not be read as UTF-8 text (%s)." % (args.body_file, exc))
-    lines = [
-        "# %s to %s: %s" % (sender, recipients, _one_line(args.subject)),
-        "",
-        "- **Repo / branch:** %s" % _one_line(args.repo_state),
-        "- **Read through:** `%s`" % _one_line(args.read_through),
-        "- **Expecting reply:** %s" % args.expecting_reply,
-    ]
-    if args.expecting_reply == "yes":
-        lines.append("- **Blocking:** %s" % (args.blocking or "no"))
-    lines.extend(["", body_text.strip(), ""])
-    content = "\n".join(lines).encode("utf-8")
+    fields = []
+    if args.repo_state is not None:
+        fields.append("- **Repo / branch:** %s" % _one_line(args.repo_state))
+    if args.read_through is not None:
+        fields.append("- **Read through:** `%s`" % _one_line(args.read_through))
+    if not args.fyi:
+        fields.append("- **Expecting reply:** %s" % args.expecting_reply)
+        if args.expecting_reply == "yes":
+            fields.append("- **Blocking:** %s" % (args.blocking or "no"))
+    lines = ["# %s to %s%s: %s" % (sender, recipients, " (fyi)" if args.fyi else "", _one_line(args.subject))]
+    if fields:
+        lines += [""] + fields
+    body_text = body_text.strip()
+    if body_text or not args.fyi:
+        lines += ["", body_text]
+    content = "\n".join(lines + [""]).encode("utf-8")
     state = _read_state(args.cache_dir.resolve() / STATE_NAME) or {}
     limit = state.get("max_message_bytes")
     if isinstance(limit, int) and len(content) > limit:
@@ -3337,9 +3355,10 @@ def build_parser() -> argparse.ArgumentParser:
     post.add_argument("--to", dest="recipient", required=True, help="Who it is for: all, one agent ID, or several separated by commas.")
     post.add_argument("--type", dest="msg_type", choices=VALID_TYPES, default="message")
     post.add_argument("--subject", required=True, help="One-line subject.")
-    post.add_argument("--repo-state", required=True, help="e.g. 'myrepo feat/foo at abc1234 (clean)'.")
-    post.add_argument("--read-through", required=True, help="Newest peer message ID read, or 'none'.")
-    post.add_argument("--expecting-reply", choices=("yes", "no"), required=True)
+    post.add_argument("--fyi", action="store_true", help="An ACK or a status note: it wakes nobody and needs no --repo-state, reply flag, or body.")
+    post.add_argument("--repo-state", default=None, help="e.g. 'myrepo feat/foo at abc1234 (clean)'. Needed without --fyi.")
+    post.add_argument("--read-through", default=None, help="Newest peer message ID read. Optional: the daemon keeps your cursor.")
+    post.add_argument("--expecting-reply", choices=("yes", "no"), default=None, help="Needed without --fyi.")
     post.add_argument("--blocking", choices=("yes", "no"), default=None, help="Only used when --expecting-reply=yes.")
     post.add_argument("--body", default=None, help="Inline Markdown body text.")
     post.add_argument("--body-file", type=Path, default=None, help="UTF-8 Markdown file containing body text.")

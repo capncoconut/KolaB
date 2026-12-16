@@ -91,11 +91,42 @@ class InProcess(unittest.TestCase):
     def ids(self, reply) -> list:
         return [item[0] for item in reply["items"]]
 
+    def watch_once(self, daemon, agent, **kw):
+        """What a watcher that checks once and leaves is told: (event, payload)."""
+        ours, theirs = socket.socketpair()
+        try:
+            daemon.watch(theirs, agent, once=True, **kw)
+            mc._recv_frame(ours, mc.MIB)  # "armed"
+            return mc._recv_frame(ours, 64 * mc.MIB)
+        finally:
+            ours.close()
+            theirs.close()
+
+    def waiting_watcher(self, daemon, agent, **kw):
+        """A watcher that waits, as an agent's background watcher does. Returns the socket its event arrives on."""
+        ours, theirs = socket.socketpair()
+        thread = threading.Thread(target=daemon.watch, args=(theirs, agent), kwargs=kw, daemon=True)
+        thread.start()
+
+        def done():
+            ours.close()  # the watcher notices within a second that nobody listens
+            thread.join(10)
+            theirs.close()
+
+        self.addCleanup(done)
+        ours.settimeout(30)
+        mc._recv_frame(ours, mc.MIB)  # "armed"
+        return ours
+
     def to_the_log(self, daemon) -> None:
         """Write everything to the log and drop it from RAM, so that a read has to go to the log."""
         with daemon.cond:
             daemon._persist_now("test", "manual")
-            daemon.store.evict(0)
+            keep, daemon.keep_bytes = daemon.keep_bytes, 0
+            try:
+                daemon._free_memory()
+            finally:
+                daemon.keep_bytes = keep
 
 
 class Hardening(InProcess):
@@ -241,17 +272,6 @@ class StoreKeepsTheParsedFields(unittest.TestCase):
 
 
 class Addressing(InProcess):
-    def watch_once(self, daemon, agent, **kw):
-        """What a watcher that checks once and leaves is told: (event, payload)."""
-        ours, theirs = socket.socketpair()
-        try:
-            daemon.watch(theirs, agent, once=True, **kw)
-            mc._recv_frame(ours, mc.MIB)  # "armed"
-            return mc._recv_frame(ours, 64 * mc.MIB)
-        finally:
-            ours.close()
-            theirs.close()
-
     def test_a_message_to_b_is_not_read_by_c(self):
         daemon = self.daemon()
         sent = self.send(daemon, "a", "b")
@@ -342,6 +362,55 @@ class Addressing(InProcess):
             self.watch_once(daemon, "all")
         with self.assertRaises(mc.Refusal):
             daemon.dispatch("read", {"agent": "all"}, b"")
+
+
+class Fyi(InProcess):
+    def listed(self, event) -> list:
+        return [item["id"] for item in event["messages"]]
+
+    def test_an_fyi_alone_wakes_nobody(self):
+        daemon = self.daemon()
+        self.send(daemon, "a", "b", fyi=True)
+        self.assertEqual(self.watch_once(daemon, "b")[0]["event"], "none")
+
+    def test_an_fyi_arrives_with_the_next_wake(self):
+        daemon = self.daemon()
+        note = self.send(daemon, "a", "b", fyi=True)
+        real = self.send(daemon, "a", "b")
+        event, _ = self.watch_once(daemon, "b")
+        self.assertEqual((event["event"], self.listed(event), event["count"]), ("messages", [note, real], 2))
+
+    def test_a_read_delivers_an_fyi(self):
+        daemon = self.daemon()
+        note = self.send(daemon, "a", "b", fyi=True)
+        self.assertEqual(self.ids(daemon.read(agent="b")), [note])
+
+    def test_a_notice_that_expects_no_reply_still_wakes(self):
+        daemon = self.daemon()
+        pause = self.send(daemon, "a", "all", subject="pause at the next checkpoint", reply="no")
+        for agent in ("b", "c"):
+            event, _ = self.watch_once(daemon, agent)
+            self.assertEqual((event["event"], self.listed(event)), ("messages", [pause]), agent)
+
+    def test_an_fyi_that_left_ram_wakes_nobody_either(self):
+        daemon = self.daemon()
+        note = self.send(daemon, "a", "b", fyi=True)
+        self.to_the_log(daemon)
+        self.assertEqual(self.watch_once(daemon, "b")[0]["event"], "none")
+        real = self.send(daemon, "a", "b")
+        self.assertEqual(self.listed(self.watch_once(daemon, "b")[0]), [note, real])
+
+    def test_a_waiting_watcher_sleeps_through_an_fyi_and_wakes_for_the_next_message(self):
+        daemon = self.daemon()
+        ours = self.waiting_watcher(daemon, "b")
+        note = self.send(daemon, "a", "b", fyi=True)
+        ours.settimeout(2.5)  # the watcher looks again every second
+        with self.assertRaises(socket.timeout):
+            ours.recv(1)
+        ours.settimeout(30)
+        real = self.send(daemon, "a", "b")
+        event, _ = mc._recv_frame(ours, 64 * mc.MIB)
+        self.assertEqual(self.listed(event), [note, real])
 
 
 if __name__ == "__main__":
