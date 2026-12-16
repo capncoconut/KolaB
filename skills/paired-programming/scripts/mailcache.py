@@ -2947,6 +2947,11 @@ def _for_terminal(text: str) -> str:
 
 _BORDER_LIKE = (b"----- BEGIN ", b"----- END ", b"[mailcache]")
 _NOT_A_BORDER = b"(message text) "
+# Where a reader may see a line begin: after a line feed, and after every other break that
+# str.splitlines honours (a harness that shows this output may split on any of them).
+_BORDER_RE = re.compile(
+    rb"(\A|\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e]|\xc2\x85|\xe2\x80[\xa8\xa9])(?=[ \t]*(?:----- BEGIN |----- END |\[mailcache\]))"
+)
 
 
 def _shown(body: bytes) -> bytes:
@@ -2958,7 +2963,7 @@ def _shown(body: bytes) -> bytes:
     """
     if not any(mark in body for mark in _BORDER_LIKE):
         return body
-    return b"\n".join(_NOT_A_BORDER + line if line.lstrip().startswith(_BORDER_LIKE) else line for line in body.split(b"\n"))
+    return _BORDER_RE.sub(lambda found: found.group(1) + _NOT_A_BORDER, body)
 
 
 def _emit(data: bytes) -> None:
