@@ -237,7 +237,7 @@ class DaemonCase(unittest.TestCase):
         self.fail("compression did not finish")
 
     def names(self):
-        return sorted(p.name for p in self.cache.iterdir())
+        return sorted(p.name for p in self.cache.iterdir() if p.name != "parallel.md.index")
 
     def log_name(self):
         return "parallel.md.tar." + ("zst" if mc.zstd_engine() else "xz")

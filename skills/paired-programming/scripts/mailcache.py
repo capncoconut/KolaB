@@ -1081,16 +1081,16 @@ def _read_partial_or_eof(stream, size: int) -> bytes:
 
 
 def _merge_contracts(existing: list, added: list) -> list:
-    """Keep the newest contract headline per recipient list, ordered oldest first."""
-    by_to: dict = {}
+    """Keep the newest contract headline per (sender, recipient list), ordered oldest first."""
+    by_key: dict = {}
     for item in existing:
-        by_to[item.get("to", "all")] = item
+        by_key[(item.get("from", ""), item.get("to", "all"))] = item
     for item in added:
-        key = item.get("to", "all")
-        prev = by_to.get(key)
+        key = (item.get("from", ""), item.get("to", "all"))
+        prev = by_key.get(key)
         if prev is None or item["id"] >= prev["id"]:
-            by_to[key] = item
-    return sorted(by_to.values(), key=lambda h: h["id"])
+            by_key[key] = item
+    return sorted(by_key.values(), key=lambda h: h["id"])
 
 
 def _summarize_records(records, offset: int, end: int):
@@ -2455,7 +2455,7 @@ class Daemon:
             unknown = [name for name in meta.to if name not in self.seen]
             return dict(self._snapshot(), id=msg_id, wrote=wrote, unknown=unknown)
 
-    def _from_log(self, since: str, upto_id: str, limit: int, wanted, last, with_bodies: bool):
+    def _from_log(self, since: str, upto_id: str, limit: int, wanted, last, with_bodies: bool, count_all: bool = False):
         """Messages that are no longer in RAM: ids in (since, upto_id] from the compressed log."""
         if limit <= 0:
             return [], False
@@ -2481,6 +2481,18 @@ class Daemon:
                 held += len(body)
             return list(found), truncated
         candidates = [m for m in members if m["count"] > 0 and m["last_id"] > since and m["first_id"] <= upto_id]
+        if last is not None and count_all:
+            ring = collections.deque(maxlen=last)
+            for member in candidates:
+                for msg_id, body in self.log.records(limit=member["end"], start=member["offset"]):
+                    if msg_id > upto_id:
+                        return list(ring), False
+                    if msg_id <= since:
+                        continue
+                    meta = parse_meta(sender_of(msg_id), body)
+                    if wanted(msg_id, meta):
+                        ring.append((msg_id, len(body), body if with_bodies else b"", meta))
+            return list(ring), False
         if last is not None:
             chunks: list = []
             got = 0
@@ -2717,7 +2729,7 @@ class Daemon:
             limit = self.verified_size
         older = []
         if evicted_last:  # all of it has to be looked at for the count, also when RAM alone fills the list
-            older, _ = self._from_log("", min(upto, evicted_last), limit, history, JOIN_HEADLINES, False)
+            older, _ = self._from_log("", min(upto, evicted_last), limit, history, JOIN_HEADLINES, False, count_all=True)
         listed = ([(msg_id, size, meta) for msg_id, size, _, meta in older] + list(newest))[-JOIN_HEADLINES:]
         return [self._headline(*item) for item in listed], count[0] - len(listed)
 

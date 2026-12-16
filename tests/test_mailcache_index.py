@@ -240,18 +240,37 @@ class MemberIndexInProcess(delivery.InProcess):
     def test_join_shows_an_evicted_contract_without_reading_the_log_from_the_start(self):
         d = self.daemon(capacity=64 * KB, max_message=16 * KB, keep=0.05)
         c1 = self.send(d, "claude", to="all", msg_type="contract", subject="Initial contract", body="rules v1")
+        c_own = self.send(d, "claude", to="neon", msg_type="contract", subject="Claude private", body="v1")
+        self.send(d, "codex", to="neon", msg_type="contract", subject="Codex private", body="v2")
         d.flush("claude")
         for i in range(4):
             self.send(d, "a", to="b", subject="chatter %d" % i, body="z" * 400)
             d.flush("a")
+        d.read(agent="b")  # returning agent so join checks contract + unread only
+        d.read(agent="claude")
         d2 = self.daemon(capacity=16 * KB, max_message=4 * KB, keep=0.10)
         self.assertNotIn(c1, d2.store.ids)
         calls = _count_codec_reads(d2)
-        older = d2._older_contracts()
-        self.assertEqual([h["id"] for h in older], [c1])
-        self.assertEqual(older[0]["subject"], "Initial contract")
-        self.assertEqual(older[0]["to"], "all")
-        self.assertEqual(calls, [], "Finding an evicted contract must not decompress the log")
+        reply_b, _ = d2.join("b")
+        self.assertEqual(reply_b["contract"]["id"], c1)
+        self.assertEqual(reply_b["contract"]["subject"], "Initial contract")
+        self.assertEqual(reply_b["contract"]["to"], "all")
+        # Own evicted contract is still visible to its author even after another author wrote to the same recipient.
+        reply_claude, _ = d2.join("claude")
+        self.assertEqual(reply_claude["contract"]["id"], c_own)
+        self.assertEqual(calls, [], "Finding an evicted contract in join must not decompress the log")
+
+    def test_new_agent_join_counts_evicted_all_messages_accurately(self):
+        d = self.daemon(capacity=64 * KB, max_message=16 * KB, keep=0.05)
+        for m in range(3):
+            for j in range(10):
+                self.send(d, "a", to="all", subject="all-%d-%d" % (m, j), body="x" * 200)
+            d.flush("a")
+        d2 = self.daemon(capacity=16 * KB, max_message=4 * KB, keep=0.10)
+        self.assertTrue(d2.store.evicted_last_id)
+        reply, _ = d2.join("newbie")
+        self.assertEqual(len(reply["headlines"]), mc.JOIN_HEADLINES)
+        self.assertEqual(reply["older"], 30 - mc.JOIN_HEADLINES)
 
     def test_the_index_is_owner_only_and_written_by_replace(self):
         d = self.daemon(capacity=64 * KB, max_message=16 * KB)
