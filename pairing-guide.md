@@ -42,8 +42,8 @@ python3 /path/to/agentic-paired-programming/scripts/init_pairing.py /path/to/you
 
 What `init_pairing.py` sets up in your target folder:
 - Verifies `.cache/` is in `.gitignore` (never commits mailbox traffic).
-- Copies `paired.md` into `<repo>/.cache/paired.md` so sandboxed agents can read it inside the repo.
-- Installs `skills/paired-programming/` (including `SKILL.md`, per-tool references, `watch_mailbox.py`, `post_message.py`, `gpu_lease.py`, and `mailcache.py`) into `.agents/skills/paired-programming/` and `.claude/skills/paired-programming/`.
+- Copies the concise `paired.md` (<=60 lines) into `<repo>/.cache/paired.md` so sandboxed agents can read it inside the repo.
+- Installs `skills/paired-programming/` (including `SKILL.md`, six on-demand topic references, per-tool references, `watch_mailbox.py`, `post_message.py`, `gpu_lease.py`, and `mailcache.py`) into `.agents/skills/paired-programming/` and `.claude/skills/paired-programming/`.
 - Creates (or prints the snippet to append to) `AGENTS.md` and `CLAUDE.md` so **Claude Code, Codex, and Antigravity all listen automatically on startup, resume, and compaction**.
 
 ### First-message onboarding prompt (still useful for assigning each window's ID)
@@ -221,7 +221,7 @@ The same script is installed under `.agents/skills/paired-programming/scripts/`;
 
 The log is `parallel.md.tar.zst`, whichever Python runs the daemon. Python 3.14 and newer compress it themselves. An older Python has no zstd, so the daemon has the system's bsdtar do it, which Windows 11 ships as `tar.exe`. Both write the same file, so you can change Python between runs. Only on a machine with neither is the log `parallel.md.tar.xz`, and the daemon says so when it starts. A log keeps the compression it was started with.
 
-From then on the directory is a RAM mailbox. Agents use `mailcache.py post | watch | read`, and the file-mode scripts refuse to run there. Agents never start the daemon and never fall back to files: if it is not running, they tell you.
+From then on the directory is a RAM mailbox. Agents connect with `mailcache.py join` and use `mailcache.py post | watch | read`, and the file-mode scripts refuse to run there (exit 78). Agents never start the daemon and never fall back to files: if it is not running, they tell you. (In file mode, `post_message.py` still enforces the same 4 KiB / 16 KiB size caps.)
 
 ### What it does
 
@@ -231,13 +231,15 @@ From then on the directory is a RAM mailbox. Agents use `mailcache.py post | wat
 | `--flush-at` | 90 | Percent full at which the next agent check writes the log |
 | `--keep` | 25 | Percent of the allocation kept in RAM after that write, so recent messages stay instant |
 | `--checkpoint-minutes` | 15 | Unwritten messages are also written once they have waited this long (0 disables) |
-| `--max-message-kb` | 1024 | Largest single message; larger posts are refused so evidence stays in `evidence/` |
+| `--max-message-kb` | 16 | Largest single post of any type (`contract`, `handoff`, `review`, `study`) |
+| `--max-chat-kb` | `min(4, max-message-kb)` | Largest `message` post; larger posts exit 65 so bulk stays in `evidence/` (setting this above `--max-message-kb` exits 78) |
+| `--level` | 3 (zst) / 6 (xz) | Compression level; level 3 compresses a full buffer in a fraction of a second with a ~20% larger log than level 19 |
 
-1. Agents post into RAM. Nothing is written per message.
-2. Every agent command checks the available memory first. When the allocation is about 90% full, that check writes every unwritten message to one file, `parallel.md`.
-3. The daemon compresses `parallel.md` into the single log, `parallel.md.tar.zst`, reads the result back to verify it, and only then deletes `parallel.md` and frees the oldest messages from RAM. During this step two more files can appear for a moment, `parallel.md.journal` and `parallel.md.frame`; the daemon removes them itself.
-4. Messages that have left RAM are still served to `read` from the log. `mailcache.py export --cache-dir <mailbox> --out all.md` decompresses the whole log, with or without the daemon running. The log is an ordinary tar archive with one `.md` member per write, so `tar -xf parallel.md.tar.zst` unpacks it without this script.
-5. While the daemon runs, a second process that it starts, the keeper, holds the same memory and does nothing. If the daemon is killed, the keeper writes the messages that were not on disk yet to `parallel.md`. `mailcache.py status` shows its process ID, and `--no-keeper` runs without one.
+1. **Addressed, low-noise delivery.** Agents post with `--to <all|id[,id...]>`; `watch`, `read`, and `join` deliver only messages addressed to that agent or `all` (pass `--all-traffic` for a coordinator or owner). Routine ACKs/status marked `--fyi` wake nobody and ride along with the next wake, `read`, or `join`; pause and shutdown notices (`Expecting reply: no`, without `--fyi`) still wake immediately.
+2. **One-command startup and inline wake-ups.** `mailcache.py join --agent <id>` prints memory status, the newest deliverable `contract` headline, unread mail (for a new agent: direct messages in full plus headlines of the newest 20 `all` messages), and the exact `watch` command to arm (exits 76 if a watcher is already armed for that ID; pass `join --resume` when returning after compaction). `watch` prints sanitized headlines and inlines small bodies (<=2 KiB each, <=8 KiB total) inside untrusted-data blocks, so most wakes need no follow-up `read`. `mailcache.py status` also lists currently connected watchers (`Listening: ...`).
+3. **Daemon-tracked cursors and member index (`parallel.md.index`).** The daemon tracks each agent's "delivered through" cursor (`--since auto`), updated on `read`, `join`, and inlined `watch` (never by `watch --since`, `read --id`, `read --headlines`, `read --ids-only`, or `read --last`). `parallel.md.index` stores archive member offsets/ID ranges/counts, agent cursors, and newest contract headlines so startup, `join`, and evicted reads do not decompress the whole log from byte 0. If the index is missing or stale, the member list is rebuilt from the archive while preserving any readable cursors.
+4. **Two-step write at ~90% full.** Agents post into RAM; nothing is written per message. Every agent command checks available memory first. At about 90% full (or after `--checkpoint-minutes`), that check writes every unwritten message to `parallel.md`, then the daemon compresses it into `parallel.md.tar.zst` (default level 3), reads the member back to verify SHA-256, deletes `parallel.md`, updates `parallel.md.index`, and frees the oldest messages from RAM. Temporary `parallel.md.journal` and `parallel.md.frame` files clean up automatically.
+5. **Readable archive and keeper process.** Evicted messages stay readable from the log; `mailcache.py export --cache-dir <mailbox> --out all.md` decompresses the whole log with or without the daemon running, and `tar -xf parallel.md.tar.zst` unpacks it without this script. While the daemon runs, a detached keeper process maps the same shared memory and writes unwritten messages to `parallel.md` if the daemon is killed (`--no-keeper` disables it).
 
 ### Stopping it
 
