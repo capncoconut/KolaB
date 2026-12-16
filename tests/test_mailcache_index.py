@@ -11,6 +11,7 @@ sys.dont_write_bytecode = True
 
 import importlib.util
 import json
+import lzma
 import os
 import stat
 import subprocess
@@ -43,6 +44,27 @@ def _count_codec_reads(daemon):
 
     daemon.log.codec.bodies = counting_bodies
     return calls
+
+
+def _recompress_archive_solid(daemon) -> None:
+    """Recompress the daemon's multi-member archive into one solid compressed stream (any codec)."""
+    archive = daemon.log.archive
+    with archive.open("rb", buffering=0) as raw:
+        with daemon.log.codec.raw_tar(raw) as stream:
+            plain_tar = stream.read()
+    if daemon.log.codec.name == "xz":
+        archive.write_bytes(lzma.compress(plain_tar))
+    elif mc._zstd is not None:
+        archive.write_bytes(mc._zstd.compress(plain_tar, 19))
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp, "solid.tar")
+            dst = Path(tmp, "solid.zst")
+            src.write_bytes(plain_tar)
+            made = mc._run_tool([daemon.log.codec.tar, "-cf", dst.name, "--format", "raw", "--zstd", src.name], cwd=tmp)
+            if made.returncode != 0:
+                raise RuntimeError("bsdtar failed to compress solid tar: %s" % made.stderr)
+            archive.write_bytes(dst.read_bytes())
 
 
 class CompressionLevel(unittest.TestCase):
@@ -297,6 +319,139 @@ class MemberIndexInProcess(delivery.InProcess):
         self.assertEqual(idx["archive_size"], d2.log.archive_size())
         self.assertEqual(len(idx["members"]), 1)
         self.assertEqual(idx["members"][0]["last_id"], mid)
+
+    def test_unwritable_index_does_not_fail_delivery_or_warn_repeatedly(self):
+        said = []
+        d = self.daemon(capacity=128 * KB, max_message=16 * KB, say=said.append)
+        sent = [self.send(d, "a", to="b", body="text %d" % n) for n in range(3)]
+        real = mc._write_atomic
+
+        def failing(path, fill):
+            if Path(path).name == mc.INDEX_NAME:
+                raise OSError(28, "No space left on device")
+            return real(path, fill)
+
+        mc._write_atomic = failing
+        self.addCleanup(setattr, mc, "_write_atomic", real)
+        # Delivery succeeds with all 3 messages even though parallel.md.index cannot be saved.
+        got = self.ids(d.read(agent="b", since="auto"))
+        self.assertEqual(got, sent)
+        # Second advance still succeeds and does not spam the owner warning.
+        m4 = self.send(d, "a", to="b", body="text 3")
+        got2 = self.ids(d.read(agent="b", since="auto"))
+        self.assertEqual(got2, [m4])
+        warnings = [s for s in said if mc.INDEX_NAME in s]
+        self.assertEqual(len(warnings), 1, f"Expected a single index write warning, got {warnings}")
+        # After disk recovers, next auto read delivers nothing duplicated.
+        mc._write_atomic = real
+        self.assertEqual(self.ids(d.read(agent="b", since="auto")), [])
+
+    def test_unwritable_index_does_not_stop_finish_persist_or_eviction(self):
+        said = []
+        d = self.daemon(capacity=8 * KB, max_message=4 * KB, keep=0.25, flush_at=0.50, say=said.append)
+        real = mc._write_atomic
+
+        def failing(path, fill):
+            if Path(path).name == mc.INDEX_NAME:
+                raise OSError(28, "No space left on device")
+            return real(path, fill)
+
+        mc._write_atomic = failing
+        self.addCleanup(setattr, mc, "_write_atomic", real)
+        for i in range(6):
+            self.send(d, "a", to="b", subject="m%d" % i, body="x" * 900)
+        self.wait_idle(d)
+        self.assertEqual(d.persist_error, "")
+        self.assertLess(d.store.used, d.flush_at_bytes, "Eviction must still run when index write fails")
+        self.assertGreaterEqual(d.staged_upto, d.store.n_persisted)
+        self.assertTrue(any("Compressed into" in s for s in said), f"Expected compression completion message, got {said}")
+        self.assertFalse(any("could not be noted" in s for s in said), f"Unexpected failed-write notice: {said}")
+        warnings = [s for s in said if mc.INDEX_NAME in s]
+        self.assertEqual(len(warnings), 1, f"Expected a single index write warning, got {warnings}")
+
+    def test_recompressed_single_frame_archive_opens_and_reads_with_or_without_index(self):
+        d, groups = self._build_multi_member_archive(n_members=4, msgs_per_member=3, body_size=300)
+        expected = [i for g in groups for i in g]
+        _recompress_archive_solid(d)
+        index_path = self.dir / mc.INDEX_NAME
+        for keep_index in (True, False):
+            if not keep_index and index_path.exists():
+                index_path.unlink()
+            d2 = self.daemon(capacity=128 * KB, max_message=16 * KB, keep=0.01)
+            got = self.ids(d2.read(agent="z", since="none", all_traffic=True))
+            self.assertEqual(got, expected, f"keep_index={keep_index}")
+            idx = json.loads(index_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(idx["members"]), 1)
+            self.assertEqual((idx["members"][0]["offset"], idx["members"][0]["end"]), (0, d2.log.archive_size()))
+
+    def test_well_formed_index_with_wrong_offsets_and_replaced_archive_still_reads(self):
+        d, groups = self._build_multi_member_archive(n_members=4, msgs_per_member=3, body_size=300)
+        expected = [i for g in groups for i in g]
+        index_path = self.dir / mc.INDEX_NAME
+
+        # Face 1: well-formed JSON with shifted interior offsets.
+        data = json.loads(index_path.read_text(encoding="utf-8"))
+        data["members"][1]["end"] += 7
+        data["members"][2]["offset"] += 7
+        index_path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
+        d2 = self.daemon(capacity=128 * KB, max_message=16 * KB, keep=0.01)
+        self.assertEqual(self.ids(d2.read(agent="z", since="none", all_traffic=True)), expected)
+
+        # Face 2: stale index from a shorter archive whose archive_size is shifted by +5 bytes into a longer archive.
+        short = json.loads(index_path.read_text(encoding="utf-8"))
+        short_members = [dict(m) for m in short["members"][:2]]
+        short_size = short_members[-1]["end"] + 5
+        short_members[-1]["end"] = short_size
+        stale = dict(short, archive_size=short_size, members=short_members)
+        index_path.write_text(json.dumps(stale), encoding="utf-8", newline="\n")
+        d3 = self.daemon(capacity=128 * KB, max_message=16 * KB, keep=0.01)
+        self.assertEqual(self.ids(d3.read(agent="z", since="none", all_traffic=True)), expected)
+
+        # Face 3: runtime fallback in _from_log when an older member entry is wrong after open().
+        with d3.cond:
+            d3.store.evict(0)
+            d3._index_members[1]["offset"] += 7
+            d3._index_members[0]["end"] += 7
+        self.assertEqual(self.ids(d3.read(agent="z", since="none", all_traffic=True)), expected)
+        # Verify join OLDER count also does not double-count on _from_log fallback.
+        for j in range(15):
+            self.send(d3, "a", to="all", subject="extra-%d" % j, body="y" * 200)
+        d3.flush("a")
+        with d3.cond:
+            d3.store.evict(0)
+            d3._index_members[1]["offset"] += 7
+            d3._index_members[0]["end"] += 7
+        reply, _ = d3.join("fresh", all_traffic=True)
+        self.assertEqual(len(reply["headlines"]), mc.JOIN_HEADLINES)
+        self.assertEqual(reply["older"], len(expected) + 15 - mc.JOIN_HEADLINES)
+
+    def test_loaded_cursor_past_newest_is_clamped_on_open(self):
+        d, groups = self._build_multi_member_archive(n_members=2, msgs_per_member=2)
+        all_ids = [i for g in groups for i in g]
+        self.assertEqual(self.ids(d.read(agent="b", since="auto")), all_ids)
+        index_path = self.dir / mc.INDEX_NAME
+        data = json.loads(index_path.read_text(encoding="utf-8"))
+        data["cursors"]["b"] = "29991231T235959Z-message-a.md"
+        index_path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
+        d2 = self.daemon(capacity=128 * KB, max_message=16 * KB)
+        self.assertEqual(d2.cursors.get("b"), all_ids[-1])
+        after = self.send(d2, "a", to="b", body="after restart")
+        self.assertEqual(self.ids(d2.read(agent="b", since="auto")), [after])
+
+        # Also: an empty mailbox clears any future cursor in a leftover index.
+        with tempfile.TemporaryDirectory() as empty_dir:
+            empty_path = Path(empty_dir)
+            (empty_path / mc.INDEX_NAME).write_text(
+                json.dumps({"version": 1, "archive": "parallel.md.tar.zst", "archive_size": 0, "members": [], "contracts": [], "cursors": {"b": "29991231T235959Z-message-a.md"}, "seen": ["b"]}),
+                encoding="utf-8",
+                newline="\n",
+            )
+            d_empty = mc.Daemon(empty_path, capacity=64 * KB, max_message=16 * KB, checkpoint_s=0, follow_up=lambda a: None)
+            self.addCleanup(self.wait_idle, d_empty)
+            d_empty.open()
+            self.assertEqual(d_empty.cursors, {})
+            first = self.send(d_empty, "a", to="b", body="first")
+            self.assertEqual(self.ids(d_empty.read(agent="b", since="auto")), [first])
 
 
 class IndexProcessTests(harness.DaemonCase):

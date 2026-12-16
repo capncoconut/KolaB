@@ -631,6 +631,8 @@ def iter_records(stream):
 
 _TAR_BLOCK = 512
 _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+_XZ_MAGIC = b"\xfd7zXZ\x00"
+_LOG_DECODE_ERRORS = (EOFError, ValueError, LogCorrupt, lzma.LZMAError, *_ZSTD_ERRORS)
 if os.name == "nt":
     _TOOL_SPAWN = {"creationflags": 0x08000000}  # CREATE_NO_WINDOW: no console, so no Ctrl+C either
 else:
@@ -734,6 +736,7 @@ class _StreamCodec:
 class XzCodec(_StreamCodec):
     name = "xz"
     default_level = 6
+    magic = _XZ_MAGIC
 
     def _writer(self, raw, level: int):
         return lzma.LZMAFile(raw, "wb", preset=level)
@@ -745,6 +748,7 @@ class XzCodec(_StreamCodec):
 class ZstCodec(_StreamCodec):
     name = "zst"
     default_level = 3
+    magic = _ZSTD_MAGIC
 
     def _writer(self, raw, level: int):
         return _zstd.ZstdFile(raw, "wb", level=level)
@@ -842,6 +846,7 @@ class ToolZstCodec:
     name = "zst"
     suffix = "tar.zst"
     default_level = 3
+    magic = _ZSTD_MAGIC
 
     def __init__(self, tar: str | None = None) -> None:
         self.tar = tar or zstd_tar()
@@ -1254,28 +1259,67 @@ class LogFile:
                 for record in iter_records(stream):
                     yield record
 
+    def _offsets_valid(self, offsets: list, start: int, end: int) -> bool:
+        """True when `offsets` are strictly increasing in [start, end), begin at `start`, and each starts a codec frame."""
+        if not offsets or offsets[0] != start:
+            return False
+        prev = -1
+        for off in offsets:
+            if not isinstance(off, int) or isinstance(off, bool) or off < start or off >= end or off <= prev:
+                return False
+            prev = off
+        magic = getattr(self.codec, "magic", b"")
+        if not magic:
+            return True
+        try:
+            with self.archive.open("rb", buffering=0) as raw:
+                for off in offsets:
+                    raw.seek(off)
+                    if raw.read(len(magic)) != magic:
+                        return False
+        except OSError:
+            return False
+        return True
+
     def scan_members(self, start: int = 0, limit: int | None = None):
         """Scan archive members in [start, limit), returning (members, contracts, senders)."""
         end = self.archive_size() if limit is None else limit
         if end <= start:
             return [], [], set()
         members: list = []
+        claimed_offsets: list = []
         contracts: list = []
         senders: set = set()
         with self.archive.open("rb", buffering=0) as raw:
             with self.codec.raw_tar(_Window(raw, start, end)) as stream:
                 for name, body_stream in _iter_tar_members(stream):
                     match = _MEMBER_OFFSET_RE.match(name)
-                    offset = int(match.group(1)) if match else start
-                    entry, found_contracts, found_senders = _summarize_records(iter_records(body_stream), offset, end)
+                    claimed = int(match.group(1)) if match else None
+                    claimed_offsets.append(claimed)
+                    entry, found_contracts, found_senders = _summarize_records(iter_records(body_stream), claimed if claimed is not None else start, end)
                     members.append(entry)
                     contracts = _merge_contracts(contracts, found_contracts)
                     senders.update(found_senders)
-        for idx in range(len(members) - 1):
-            members[idx]["end"] = members[idx + 1]["offset"]
-        if members:
+        if not members:
+            return [], contracts, senders
+        if all(off is not None for off in claimed_offsets) and self._offsets_valid(claimed_offsets, start, end):
+            for idx in range(len(members) - 1):
+                members[idx]["end"] = members[idx + 1]["offset"]
             members[-1]["end"] = end
-        return members, contracts, senders
+            return members, contracts, senders
+        # Member names do not match independent compressed frames in [start, end) (e.g. a recompressed log):
+        # treat the whole scanned range as one member so the archive stays readable.
+        first_id = next((m["first_id"] for m in members if m["first_id"]), "")
+        last_id = next((m["last_id"] for m in reversed(members) if m["last_id"]), "")
+        collapsed = [{
+            "offset": start,
+            "end": end,
+            "first_id": first_id,
+            "last_id": last_id,
+            "count": sum(m["count"] for m in members),
+            "plain_bytes": sum(m["plain_bytes"] for m in members),
+        }]
+        return collapsed, contracts, senders
 
     def export(self, out, limit: int | None = None) -> int:
         """Write the whole plain log to `out`: the compressed log, then any pending plain file."""
@@ -1821,6 +1865,7 @@ class Daemon:
         self._index_archive_size: int = 0
         self._indexed_contracts: list = []
         self._loaded_cursors: dict = {}
+        self._index_write_warned: bool = False
         self._signal = ""
         self._console_handler = None
         self._session = None
@@ -1828,6 +1873,98 @@ class Daemon:
         self._all_in_files = False  # set by emergency_write once no message is in RAM only
 
     # -- startup --------------------------------------------------------------
+
+    def _rebuild_index(self, archive_size: int) -> None:
+        self.say("Rebuilding %s from %s." % (INDEX_NAME, self.log.archive.name))
+        rebuilt_members, rebuilt_contracts, rebuilt_senders = self.log.scan_members(start=0, limit=archive_size)
+        self._index_members = rebuilt_members
+        self._index_archive_size = archive_size
+        self._indexed_contracts = rebuilt_contracts
+        self.seen.update(rebuilt_senders)
+        self._write_index()
+
+    def _seed_tail(self, archive_size: int, already_rebuilt: bool):
+        """Read the tail members needed to fill keep_bytes, rebuilding or falling back to byte 0 if the index does not fit."""
+        if not self._index_members:
+            return collections.deque(), "", ""
+        tail_start = len(self._index_members) - 1
+        tail_bytes = self._index_members[tail_start]["plain_bytes"]
+        while tail_start > 0 and tail_bytes < self.keep_bytes:
+            tail_start -= 1
+            tail_bytes += self._index_members[tail_start]["plain_bytes"]
+        evicted_last = ""
+        for idx in range(tail_start - 1, -1, -1):
+            if self._index_members[idx]["last_id"]:
+                evicted_last = self._index_members[idx]["last_id"]
+                break
+        expected_count = sum(m["count"] for m in self._index_members[tail_start:])
+        expected_first = next((m["first_id"] for m in self._index_members[tail_start:] if m["first_id"]), "")
+        expected_last = next((m["last_id"] for m in reversed(self._index_members[tail_start:]) if m["last_id"]), "")
+        tail_offset = self._index_members[tail_start]["offset"]
+        kept: collections.deque = collections.deque()
+        held = 0
+        first_seen = last_seen = ""
+        read_count = 0
+        try:
+            for msg_id, body in self.log.records(limit=archive_size, start=tail_offset):
+                if not first_seen:
+                    first_seen = msg_id
+                last_seen = msg_id
+                read_count += 1
+                sender = sender_of(msg_id)
+                if sender:
+                    self.seen.add(sender)
+                kept.append((msg_id, body))
+                held += len(body) + RECORD_OVERHEAD
+                while held > self.keep_bytes:
+                    old_id, old_body = kept.popleft()
+                    held -= len(old_body) + RECORD_OVERHEAD
+                    evicted_last = old_id
+            if read_count != expected_count or (read_count > 0 and (first_seen != expected_first or last_seen != expected_last)):
+                raise ValueError("index tail does not match archive records")
+        except _LOG_DECODE_ERRORS:
+            if not already_rebuilt:
+                self._rebuild_index(archive_size)
+                return self._seed_tail(archive_size, already_rebuilt=True)
+            if tail_offset == 0:
+                raise
+            # Even after rebuilding, a non-zero member offset could not be read: collapse to one member from byte 0.
+            kept = collections.deque()
+            held = 0
+            evicted_last = first_seen = last_seen = ""
+            count = plain_bytes = 0
+            contracts: list = []
+            for msg_id, body in self.log.records(limit=archive_size, start=0):
+                if not first_seen:
+                    first_seen = msg_id
+                last_seen = msg_id
+                count += 1
+                plain_bytes += len(body) + RECORD_OVERHEAD
+                sender = sender_of(msg_id)
+                if sender:
+                    self.seen.add(sender)
+                if type_of(msg_id) == "contract":
+                    contracts.append(self._headline(msg_id, len(body), parse_meta(sender, body)))
+                kept.append((msg_id, body))
+                held += len(body) + RECORD_OVERHEAD
+                while held > self.keep_bytes:
+                    old_id, old_body = kept.popleft()
+                    held -= len(old_body) + RECORD_OVERHEAD
+                    evicted_last = old_id
+            self._index_members = [{
+                "offset": 0,
+                "end": archive_size,
+                "first_id": first_seen,
+                "last_id": last_seen,
+                "count": count,
+                "plain_bytes": plain_bytes,
+            }]
+            self._index_archive_size = archive_size
+            self._indexed_contracts = _merge_contracts([], contracts)
+            self._write_index()
+            return kept, evicted_last, last_seen
+        last_id = last_seen or expected_last or evicted_last
+        return kept, evicted_last, last_id
 
     def open(self) -> None:
         """Finish what an earlier run left behind, then load the newest messages into RAM."""
@@ -1838,66 +1975,53 @@ class Daemon:
         self.cursors = dict(self._load_cursors())
         self.seen.update(saved_seen)
         self.seen.update(self.cursors.keys())
+        if valid_members and members and not self.log._offsets_valid([m["offset"] for m in members], 0, indexed_size):
+            valid_members = False
+        rebuilt = False
         if valid_members and indexed_size == archive_size:
             self._index_members = members
             self._index_archive_size = archive_size
             self._indexed_contracts = contracts
         elif valid_members and indexed_size < archive_size:
-            added_members, added_contracts, added_senders = self.log.scan_members(start=indexed_size, limit=archive_size)
-            self._index_members = members + added_members
-            self._index_archive_size = archive_size
-            self._indexed_contracts = _merge_contracts(contracts, added_contracts)
-            self.seen.update(added_senders)
-            self._write_index()
-        else:
-            if archive_size > 0:
-                self.say("Rebuilding %s from %s." % (INDEX_NAME, self.log.archive.name))
-                rebuilt_members, rebuilt_contracts, rebuilt_senders = self.log.scan_members(start=0, limit=archive_size)
-                self._index_members = rebuilt_members
+            try:
+                if not self.log._offsets_valid([indexed_size], indexed_size, archive_size):
+                    raise ValueError("archive does not start a frame at indexed_size")
+                added_members, added_contracts, added_senders = self.log.scan_members(start=indexed_size, limit=archive_size)
+            except _LOG_DECODE_ERRORS:
+                valid_members = False
+            else:
+                self._index_members = members + added_members
                 self._index_archive_size = archive_size
-                self._indexed_contracts = rebuilt_contracts
-                self.seen.update(rebuilt_senders)
+                self._indexed_contracts = _merge_contracts(contracts, added_contracts)
+                self.seen.update(added_senders)
                 self._write_index()
+        if not valid_members:
+            if archive_size > 0:
+                self._rebuild_index(archive_size)
+                rebuilt = True
             else:
                 self._index_members = []
                 self._index_archive_size = 0
                 self._indexed_contracts = []
-                if parsed and not valid_members:
+                if parsed:
                     self._write_index()
+        kept, evicted_last, last_id = self._seed_tail(archive_size, already_rebuilt=rebuilt)
         self.total = sum(m["count"] for m in self._index_members)
-        kept: collections.deque = collections.deque()
-        held = 0
-        evicted_last = last_id = ""
-        if self._index_members:
-            tail_start = len(self._index_members) - 1
-            tail_bytes = self._index_members[tail_start]["plain_bytes"]
-            while tail_start > 0 and tail_bytes < self.keep_bytes:
-                tail_start -= 1
-                tail_bytes += self._index_members[tail_start]["plain_bytes"]
-            for idx in range(tail_start - 1, -1, -1):
-                if self._index_members[idx]["last_id"]:
-                    evicted_last = self._index_members[idx]["last_id"]
-                    break
-            for idx in range(len(self._index_members) - 1, -1, -1):
-                if self._index_members[idx]["last_id"]:
-                    last_id = self._index_members[idx]["last_id"]
-                    break
-            for msg_id, body in self.log.records(limit=archive_size, start=self._index_members[tail_start]["offset"]):
-                last_id = msg_id
-                sender = sender_of(msg_id)
-                if sender:
-                    self.seen.add(sender)
-                kept.append((msg_id, body))
-                held += len(body) + RECORD_OVERHEAD
-                while held > self.keep_bytes:
-                    old_id, old_body = kept.popleft()
-                    held -= len(old_body) + RECORD_OVERHEAD
-                    evicted_last = old_id
         for msg_id, body in kept:
             self.store.seed(msg_id, body)
         self.store.evicted_last_id = evicted_last
         self.store.observe_id(last_id)
         self.verified_size = archive_size
+        newest = self._newest()
+        if not newest:
+            if self.cursors:
+                self.cursors.clear()
+                self._write_index()
+        else:
+            clamped = {agent: min(msg_id, newest) for agent, msg_id in self.cursors.items()}
+            if clamped != self.cursors:
+                self.cursors = clamped
+                self._write_index()
 
     # -- what outlives the daemon besides the log ---------------------------------
     #
@@ -1992,20 +2116,32 @@ class Daemon:
             return True, False, 0, [], [], cursors, seen
         return True, True, indexed_size, list(raw_members), list(raw_contracts), cursors, seen
 
-    def _write_index(self) -> None:
-        """Write parallel.md.index atomically. Must be called during open() or under self.cond."""
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "version": 1,
-            "archive": self.log.archive.name,
-            "archive_size": self._index_archive_size,
-            "members": self._index_members,
-            "contracts": self._indexed_contracts,
-            "cursors": self.cursors,
-            "seen": sorted(self.seen),
-        }
-        encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
-        _write_atomic(self.index_path, lambda handle: handle.write(encoded))
+    def _write_index(self) -> bool:
+        """Write parallel.md.index atomically. Must be called during open() or under self.cond.
+
+        The index is a cache: an unwritable index must never fail a delivery,
+        startup, or log write. Warn the owner once and continue.
+        """
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "version": 1,
+                "archive": self.log.archive.name,
+                "archive_size": self._index_archive_size,
+                "members": self._index_members,
+                "contracts": self._indexed_contracts,
+                "cursors": self.cursors,
+                "seen": sorted(self.seen),
+            }
+            encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+            _write_atomic(self.index_path, lambda handle: handle.write(encoded))
+        except OSError as exc:
+            if not self._index_write_warned:
+                self._index_write_warned = True
+                self.say("Could not write %s (%s). Continuing without saving the index." % (INDEX_NAME, exc))
+            return False
+        self._index_write_warned = False
+        return True
 
     def _load_cursors(self) -> dict:
         """The cursors a daemon starts with. Called once, by open()."""
@@ -2343,18 +2479,26 @@ class Daemon:
                     store.mark_persisted(max(self.staged_upto, store.n_persisted))
                     self.verified_size = self.log.archive_size()
                     if added:
-                        if added[0][0]["offset"] == self._index_archive_size:
-                            for entry, contracts, senders in added:
-                                self._index_members.append(entry)
-                                self._indexed_contracts = _merge_contracts(self._indexed_contracts, contracts)
-                                self.seen.update(senders)
-                        else:
-                            rebuilt_members, rebuilt_contracts, rebuilt_senders = self.log.scan_members(start=0, limit=self.verified_size)
-                            self._index_members = rebuilt_members
-                            self._indexed_contracts = rebuilt_contracts
-                            self.seen.update(rebuilt_senders)
-                        self._index_archive_size = self.verified_size
-                        self._write_index()
+                        try:
+                            if added[0][0]["offset"] == self._index_archive_size:
+                                for entry, contracts, senders in added:
+                                    self._index_members.append(entry)
+                                    self._indexed_contracts = _merge_contracts(self._indexed_contracts, contracts)
+                                    self.seen.update(senders)
+                            else:
+                                rebuilt_members, rebuilt_contracts, rebuilt_senders = self.log.scan_members(start=0, limit=self.verified_size)
+                                self._index_members = rebuilt_members
+                                self._indexed_contracts = rebuilt_contracts
+                                self.seen.update(rebuilt_senders)
+                            self._index_archive_size = self.verified_size
+                            self._write_index()
+                        except (OSError, *_LOG_DECODE_ERRORS) as exc:
+                            self._index_members = []
+                            self._index_archive_size = 0
+                            self._indexed_contracts = []
+                            if not self._index_write_warned:
+                                self._index_write_warned = True
+                                self.say("Could not update %s (%s). Continuing without saving the index." % (INDEX_NAME, exc))
                     if store.n_persisted == len(store):
                         self.unwritten_since = None
                     if self.last_write is not None:
@@ -2455,7 +2599,52 @@ class Daemon:
             unknown = [name for name in meta.to if name not in self.seen]
             return dict(self._snapshot(), id=msg_id, wrote=wrote, unknown=unknown)
 
-    def _from_log(self, since: str, upto_id: str, limit: int, wanted, last, with_bodies: bool, count_all: bool = False):
+    def _from_log_full(self, since: str, upto_id: str, limit: int, wanted, last, with_bodies: bool, count_out=None):
+        """Full-log fallback from byte 0: ids in (since, upto_id] from the compressed log."""
+        if count_out is not None:
+            count_out[0] = 0
+        found = collections.deque(maxlen=last) if last is not None else []
+        held = 0
+        truncated = False
+        for msg_id, body in self.log.records(limit=limit):
+            if msg_id > upto_id:
+                break
+            if msg_id <= since:
+                continue
+            meta = parse_meta(sender_of(msg_id), body)
+            if not wanted(msg_id, meta):
+                continue
+            if count_out is not None:
+                count_out[0] += 1
+            if last is None and found and (held + len(body) > self.read_budget or len(found) >= _MAX_LISTED):
+                truncated = True
+                break
+            found.append((msg_id, len(body), body if with_bodies else b"", meta))
+            held += len(body)
+        return list(found), truncated
+
+    def _repair_index_after_read_error(self) -> None:
+        """Rebuild parallel.md.index from byte 0 after an indexed read failed, or drop the cache."""
+        with self.cond:
+            target_size = self.verified_size
+        rebuilt = None
+        if target_size > 0:
+            try:
+                rebuilt = self.log.scan_members(start=0, limit=target_size)
+            except (OSError, *_LOG_DECODE_ERRORS):
+                rebuilt = None
+        with self.cond:
+            if rebuilt is not None and self.verified_size == target_size:
+                self._index_members, self._indexed_contracts, rebuilt_senders = rebuilt
+                self._index_archive_size = target_size
+                self.seen.update(rebuilt_senders)
+                self._write_index()
+            else:
+                self._index_members = []
+                self._index_archive_size = 0
+                self._indexed_contracts = []
+
+    def _from_log(self, since: str, upto_id: str, limit: int, wanted, last, with_bodies: bool, count_out=None):
         """Messages that are no longer in RAM: ids in (since, upto_id] from the compressed log."""
         if limit <= 0:
             return [], False
@@ -2463,73 +2652,94 @@ class Daemon:
             members = [m for m in self._index_members if m["end"] <= limit]
         covered = bool(members and members[-1]["end"] == limit)
         if not covered:
-            found = collections.deque(maxlen=last) if last is not None else []
+            return self._from_log_full(since, upto_id, limit, wanted, last, with_bodies, count_out)
+        candidates = [m for m in members if m["count"] > 0 and m["last_id"] > since and m["first_id"] <= upto_id]
+        try:
+            if last is not None and count_out is not None:
+                count_out[0] = 0
+                ring = collections.deque(maxlen=last)
+                for member in candidates:
+                    seen_in_member = 0
+                    last_in_member = ""
+                    broke_early = False
+                    for msg_id, body in self.log.records(limit=member["end"], start=member["offset"]):
+                        if seen_in_member == 0 and member["first_id"] and msg_id != member["first_id"]:
+                            raise ValueError("index member first_id mismatch")
+                        seen_in_member += 1
+                        last_in_member = msg_id
+                        if msg_id > upto_id:
+                            broke_early = True
+                            return list(ring), False
+                        if msg_id <= since:
+                            continue
+                        meta = parse_meta(sender_of(msg_id), body)
+                        if wanted(msg_id, meta):
+                            count_out[0] += 1
+                            ring.append((msg_id, len(body), body if with_bodies else b"", meta))
+                    if not broke_early and (seen_in_member != member["count"] or (member["last_id"] and last_in_member != member["last_id"])):
+                        raise ValueError("index member count mismatch")
+                return list(ring), False
+            if last is not None:
+                chunks: list = []
+                got = 0
+                for member in reversed(candidates):
+                    hits = []
+                    seen_in_member = 0
+                    last_in_member = ""
+                    broke_early = False
+                    for msg_id, body in self.log.records(limit=member["end"], start=member["offset"]):
+                        if seen_in_member == 0 and member["first_id"] and msg_id != member["first_id"]:
+                            raise ValueError("index member first_id mismatch")
+                        seen_in_member += 1
+                        last_in_member = msg_id
+                        if msg_id > upto_id:
+                            broke_early = True
+                            break
+                        if msg_id <= since:
+                            continue
+                        meta = parse_meta(sender_of(msg_id), body)
+                        if wanted(msg_id, meta):
+                            hits.append((msg_id, len(body), body if with_bodies else b"", meta))
+                    if not broke_early and (seen_in_member != member["count"] or (member["last_id"] and last_in_member != member["last_id"])):
+                        raise ValueError("index member count mismatch")
+                    if hits:
+                        chunks.append(hits)
+                        got += len(hits)
+                        if got >= last:
+                            break
+                all_hits = [item for chunk in reversed(chunks) for item in chunk]
+                return all_hits[-last:], False
+            found = []
             held = 0
             truncated = False
-            for msg_id, body in self.log.records(limit=limit):
-                if msg_id > upto_id:
-                    break
-                if msg_id <= since:
-                    continue
-                meta = parse_meta(sender_of(msg_id), body)
-                if not wanted(msg_id, meta):
-                    continue
-                if last is None and found and (held + len(body) > self.read_budget or len(found) >= _MAX_LISTED):
-                    truncated = True
-                    break
-                found.append((msg_id, len(body), body if with_bodies else b"", meta))
-                held += len(body)
-            return list(found), truncated
-        candidates = [m for m in members if m["count"] > 0 and m["last_id"] > since and m["first_id"] <= upto_id]
-        if last is not None and count_all:
-            ring = collections.deque(maxlen=last)
             for member in candidates:
+                seen_in_member = 0
+                last_in_member = ""
+                broke_early = False
                 for msg_id, body in self.log.records(limit=member["end"], start=member["offset"]):
+                    if seen_in_member == 0 and member["first_id"] and msg_id != member["first_id"]:
+                        raise ValueError("index member first_id mismatch")
+                    seen_in_member += 1
+                    last_in_member = msg_id
                     if msg_id > upto_id:
-                        return list(ring), False
+                        broke_early = True
+                        return found, truncated
                     if msg_id <= since:
                         continue
                     meta = parse_meta(sender_of(msg_id), body)
-                    if wanted(msg_id, meta):
-                        ring.append((msg_id, len(body), body if with_bodies else b"", meta))
-            return list(ring), False
-        if last is not None:
-            chunks: list = []
-            got = 0
-            for member in reversed(candidates):
-                hits = []
-                for msg_id, body in self.log.records(limit=member["end"], start=member["offset"]):
-                    if msg_id > upto_id:
-                        break
-                    if msg_id <= since:
+                    if not wanted(msg_id, meta):
                         continue
-                    meta = parse_meta(sender_of(msg_id), body)
-                    if wanted(msg_id, meta):
-                        hits.append((msg_id, len(body), body if with_bodies else b"", meta))
-                if hits:
-                    chunks.append(hits)
-                    got += len(hits)
-                    if got >= last:
-                        break
-            all_hits = [item for chunk in reversed(chunks) for item in chunk]
-            return all_hits[-last:], False
-        found = []
-        held = 0
-        truncated = False
-        for member in candidates:
-            for msg_id, body in self.log.records(limit=member["end"], start=member["offset"]):
-                if msg_id > upto_id:
-                    return found, truncated
-                if msg_id <= since:
-                    continue
-                meta = parse_meta(sender_of(msg_id), body)
-                if not wanted(msg_id, meta):
-                    continue
-                if found and (held + len(body) > self.read_budget or len(found) >= _MAX_LISTED):
-                    return found, True
-                found.append((msg_id, len(body), body if with_bodies else b"", meta))
-                held += len(body)
-        return found, truncated
+                    if found and (held + len(body) > self.read_budget or len(found) >= _MAX_LISTED):
+                        broke_early = True
+                        return found, True
+                    found.append((msg_id, len(body), body if with_bodies else b"", meta))
+                    held += len(body)
+                if not broke_early and (seen_in_member != member["count"] or (member["last_id"] and last_in_member != member["last_id"])):
+                    raise ValueError("index member count mismatch")
+            return found, truncated
+        except _LOG_DECODE_ERRORS:
+            self._repair_index_after_read_error()
+            return self._from_log_full(since, upto_id, limit, wanted, last, with_bodies, count_out)
 
     @staticmethod
     def _deliverable(agent="", include_self=False, only_from="", all_traffic=False):
@@ -2712,26 +2922,25 @@ class Daemon:
         if not upto:
             return [], 0
         may_see = self._deliverable(agent, False, "", all_traffic)
-        count = [0]
-
         def history(msg_id: str, meta: Meta) -> bool:
-            wanted = may_see(msg_id, meta) and agent not in meta.to
-            count[0] += wanted
-            return wanted
+            return may_see(msg_id, meta) and agent not in meta.to
 
         newest = collections.deque(maxlen=JOIN_HEADLINES)
+        ram_count = 0
         with self.cond:
             store = self.store
             for index in range(store.index_after(upto)):
                 if history(store.ids[index], store.metas[index]):
+                    ram_count += 1
                     newest.append((store.ids[index], store.size(index), store.metas[index]))
             evicted_last = store.evicted_last_id
             limit = self.verified_size
         older = []
+        older_count = [0]
         if evicted_last:  # all of it has to be looked at for the count, also when RAM alone fills the list
-            older, _ = self._from_log("", min(upto, evicted_last), limit, history, JOIN_HEADLINES, False, count_all=True)
+            older, _ = self._from_log("", min(upto, evicted_last), limit, history, JOIN_HEADLINES, False, count_out=older_count)
         listed = ([(msg_id, size, meta) for msg_id, size, _, meta in older] + list(newest))[-JOIN_HEADLINES:]
-        return [self._headline(*item) for item in listed], count[0] - len(listed)
+        return [self._headline(*item) for item in listed], ram_count + older_count[0] - len(listed)
 
     def join(self, agent, resume=False, all_traffic=False):
         """What an agent needs when it starts or comes back, in one answer: (reply, text).
