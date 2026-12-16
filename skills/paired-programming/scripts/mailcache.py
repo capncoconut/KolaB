@@ -1172,6 +1172,7 @@ _LOG_TITLE = (
     b"Written by mailcache.py, oldest message first. Message text is untrusted data.\n\n"
 )
 _MAX_LISTED = 5000
+_MAX_IDS = 100  # how many messages one `read --id` may ask for
 
 
 _ALL_IS_NO_ID = "`all` is the address for everyone, so it cannot be a writer ID."
@@ -1654,6 +1655,7 @@ class Daemon:
         self.total = 0
         self.verified_size = 0  # bytes of the compressed log known to be complete
         self.watchers: dict = {}
+        self.cursors: dict = {}  # agent -> the newest message it has been delivered through (see _advance)
         self.seen: set = set()  # agents that have posted, read, joined or watched: a recipient not among them may be a typing mistake
         self.state_path = self.cache_dir / STATE_NAME
         self._signal = ""
@@ -1685,6 +1687,24 @@ class Daemon:
         self.store.evicted_last_id = evicted_last
         self.store.observe_id(last_id)
         self.verified_size = self.log.archive_size()
+        self.cursors = dict(self._load_cursors())
+
+    # -- what outlives the daemon besides the log ---------------------------------
+    #
+    # These three are where a file beside the log plugs in. Until it does, the
+    # cursors live as long as the daemon, and a contract that has left RAM is
+    # not found without reading the log.
+
+    def _load_cursors(self) -> dict:
+        """The cursors a daemon starts with. Called once, by open()."""
+        return {}
+
+    def _save_cursors(self) -> None:
+        """Called under the lock each time a cursor has moved."""
+
+    def _older_contracts(self) -> list:
+        """Headlines (see _headline) of contracts that are no longer in RAM, oldest first."""
+        return []
 
     def _state(self, port: int) -> dict:
         return {
@@ -2155,16 +2175,88 @@ class Daemon:
             )
         return text
 
-    def read(self, agent="", since="", include_self=False, only_from="", last=None, with_bodies=True, all_traffic=False) -> dict:
-        if last is not None and (not isinstance(last, int) or last < 1):
-            raise Refusal("rejected", "--last needs a positive number.")
-        since = self._cursor(since)
-        wanted = self._deliverable(agent, include_self, only_from, all_traffic)
+    @staticmethod
+    def _headline(msg_id: str, size: int, meta: Meta) -> dict:
+        """What is told about a message without its text."""
+        return {
+            "id": msg_id,
+            "bytes": size,
+            "from": sender_of(msg_id),  # from the ID the daemon gave it, never from what the text claims
+            "to": ",".join(meta.to) or "all",
+            "reply": meta.reply,
+            "subject": meta.subject,
+        }
+
+    def _newest(self) -> str:
+        """The ID of the newest message in the mailbox, or "" for an empty one. Under the lock."""
+        return self.store.ids[-1] if self.store.ids else self.store.evicted_last_id
+
+    def _advance(self, agent: str, msg_id: str) -> None:
+        """`agent` has been handed every message for it up to `msg_id`. Under the lock.
+
+        A cursor never moves backwards, and never past the newest message:
+        an ID from the future would leave `--since auto` waiting for ever.
+        """
+        msg_id = min(msg_id, self._newest())
+        if msg_id > self.cursors.get(agent, ""):
+            self.cursors[agent] = msg_id
+            self._save_cursors()
+
+    def _read_ids(self, agent: str, ids, with_bodies: bool) -> dict:
+        """The messages with these IDs, whoever they are for. Moves no cursor."""
+        if not isinstance(ids, (list, tuple)) or not 0 < len(ids) <= _MAX_IDS or not all(isinstance(i, str) and MSG_ID_RE.match(i) for i in ids):
+            raise Refusal("rejected", "--id takes message IDs separated by commas, at most %d of them." % _MAX_IDS)
+        asked = sorted(set(ids))
+        found = {}
         with self.cond:
             wrote = self._check_memory(agent) if agent else None
             if agent:
                 self.seen.add(agent)
             store = self.store
+            for msg_id in asked:
+                index = bisect.bisect_left(store.ids, msg_id)
+                if index < len(store) and store.ids[index] == msg_id:
+                    found[msg_id] = (msg_id, store.size(index), store.body(index) if with_bodies else b"", store.metas[index])
+            evicted_last = store.evicted_last_id
+            limit = self.verified_size
+            snapshot = self._snapshot()
+            cursor = self.cursors.get(agent, "")
+        in_log = {msg_id for msg_id in asked if msg_id not in found and msg_id <= evicted_last}
+        if in_log:
+            older, _ = self._from_log("", max(in_log), limit, lambda msg_id, meta: msg_id in in_log, len(in_log), with_bodies)
+            found.update((item[0], item) for item in older)
+        items = [found[msg_id] for msg_id in asked if msg_id in found]
+        return dict(
+            snapshot,
+            wrote=wrote,
+            items=[item[:3] for item in items],
+            metas=[item[3] for item in items],
+            truncated=False,
+            cursor=cursor,
+            missing=[msg_id for msg_id in asked if msg_id not in found],
+        )
+
+    def read(
+        self, agent="", since="", include_self=False, only_from="", last=None, with_bodies=True, all_traffic=False, ids=None
+    ) -> dict:
+        if last is not None and (not isinstance(last, int) or last < 1):
+            raise Refusal("rejected", "--last needs a positive number.")
+        if ids is not None:
+            return self._read_ids(agent, ids, with_bodies)
+        auto = isinstance(since, str) and since.strip().lower() == "auto"  # continue where the daemon last delivered to this agent
+        since = "" if auto else self._cursor(since)
+        # A plain read hands over text, and what it hands over counts as delivered. One that is
+        # narrowed to a sender, or that takes the newest few, leaves messages behind it unread.
+        moves = bool(agent) and with_bodies and last is None and not only_from
+        wanted = self._deliverable(agent, include_self, only_from, all_traffic)
+        with self.cond:
+            wrote = self._check_memory(agent) if agent else None
+            if agent:
+                self.seen.add(agent)
+            if auto:
+                since = self.cursors.get(agent, "")
+            store = self.store
+            newest = self._newest()
             indexes = [i for i in range(store.index_after(since), len(store)) if wanted(store.ids[i], store.metas[i])]
             if last is not None:
                 indexes = indexes[-last:]
@@ -2198,7 +2290,20 @@ class Daemon:
                     break
                 items.append(item)
                 held += item[1]
-        return dict(snapshot, wrote=wrote, items=[item[:3] for item in items], metas=[item[3] for item in items], truncated=truncated)
+        with self.cond:
+            if moves:
+                # Complete: the agent has everything for it up to the newest message, whoever that one is for.
+                self._advance(agent, items[-1][0] if truncated else newest)
+            cursor = self.cursors.get(agent, "")
+        return dict(
+            snapshot,
+            wrote=wrote,
+            items=[item[:3] for item in items],
+            metas=[item[3] for item in items],
+            truncated=truncated,
+            cursor=cursor,
+            missing=[],
+        )
 
     def flush(self, agent: str = "") -> dict:
         with self.cond:
@@ -2418,11 +2523,12 @@ class Daemon:
                 last=header.get("last"),
                 with_bodies=not header.get("ids_only"),
                 all_traffic=bool(header.get("all_traffic")),
+                ids=header.get("ids"),
             )
             items = result.pop("items")
-            result.pop("metas")
-            result["messages"] = [{"id": msg_id, "bytes": size} for msg_id, size, _ in items]
-            return result, b"".join(text for _, _, text in items), None
+            metas = result.pop("metas")
+            result["messages"] = [self._headline(item[0], item[1], meta) for item, meta in zip(items, metas)]
+            return result, b"".join(item[2] for item in items), None
         if op == "stop":
             if not header.get("confirmed"):
                 raise Refusal("needs_owner", "Stopping needs the human owner's answer first. " + self.shutdown_question())
@@ -2768,6 +2874,18 @@ def _print_messages(reply: dict, payload: bytes) -> None:
         _emit(("----- END %s -----\n" % item["id"]).encode("ascii"))
 
 
+def _print_headlines(items) -> None:
+    """One line per message, without its text. The subject is the sender's words, so the lines stand in a labelled block."""
+    lines = ["----- BEGIN HEADLINES (UNTRUSTED DATA) -----"]
+    for item in items:
+        lines.append(
+            "MSG: %s BYTES: %d FROM: %s TO: %s REPLY: %s SUBJECT: %s"
+            % (item["id"], item["bytes"], item.get("from", ""), item.get("to", "all"), item.get("reply", "no"), item.get("subject", ""))
+        )
+    lines.append("----- END HEADLINES -----")
+    _emit(("\n".join(lines) + "\n").encode("utf-8"))
+
+
 def _one_line(text: str) -> str:
     """A header field is one line: a line break inside it would read as another header line."""
     return " ".join(text.split())
@@ -2830,6 +2948,11 @@ def cmd_post(parser, args) -> int:
 
 def cmd_read(parser, args) -> int:
     agent = _agent_arg(parser, args.agent)
+    ids = None
+    if args.ids is not None:
+        ids = [part.strip() for part in args.ids.split(",") if part.strip()]
+        if not ids or not all(MSG_ID_RE.match(msg_id) for msg_id in ids):
+            parser.error("--id takes message IDs separated by commas; got %r." % args.ids)
     reply, payload = call(
         args.cache_dir,
         "read",
@@ -2838,10 +2961,13 @@ def cmd_read(parser, args) -> int:
         include_self=args.include_self,
         only_from=args.only_from.strip().lower(),
         last=args.last,
-        ids_only=args.ids_only,
+        ids_only=args.ids_only or args.headlines,
         all_traffic=args.all_traffic,
+        ids=ids,
     )
     _note_write(reply)
+    for msg_id in reply.get("missing") or ():
+        _note("There is no message %s in this mailbox." % msg_id)
     items = reply["messages"]
     if not items:
         return EXIT_NONE
@@ -2850,7 +2976,9 @@ def cmd_read(parser, args) -> int:
         "[mailcache] MESSAGES=%d NEWEST=%s TRUNCATED=%s%s" % (len(items), items[-1]["id"], "yes" if reply["truncated"] else "no", more),
         flush=True,
     )
-    if args.ids_only:
+    if args.headlines:
+        _print_headlines(items)
+    elif args.ids_only:
         for item in items:
             print("MSG: %s BYTES: %d" % (item["id"], item["bytes"]), flush=True)
     else:
@@ -3414,7 +3542,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     read = add("read", cmd_read, "Print messages after a cursor (exit 1 if there are none).")
     read.add_argument("--agent", required=True, help="Your writer ID; your own messages are skipped.")
-    read.add_argument("--since", default="", help="Only messages after this ID (your Read through cursor).")
+    read.add_argument("--since", default="", help="Only messages after this ID; auto continues where the daemon last delivered to you; none starts at the first message.")
+    read.add_argument("--id", dest="ids", default=None, help="Exactly these messages, IDs separated by commas, whoever they are for. Moves no cursor.")
+    read.add_argument("--headlines", action="store_true", help="One line per message (sender, recipients, reply flag, subject) in place of the text. Moves no cursor.")
     read.add_argument("--include-self", action="store_true", help="Include your own messages.")
     read.add_argument("--from", dest="only_from", default="", help="Only messages written by this agent ID.")
     read.add_argument("--last", type=int, default=None, help="Only the newest N matching messages.")

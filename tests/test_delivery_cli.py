@@ -221,5 +221,59 @@ class FileModeCaps(unittest.TestCase):
         self.assertEqual(len(self.files()), 1)
 
 
+class CursorsCli(Case):
+    def test_read_since_auto_through_the_cli(self):
+        self.post("a", "BODY-ONE", to="b")
+        self.assertIn("BODY-ONE", self.out(self.cli("read", "--agent", "b", "--since", "auto")))
+        self.assertEqual(self.cli("read", "--agent", "b", "--since", "auto").returncode, 1)
+        self.post("a", "BODY-TWO", to="b")
+        again = self.out(self.cli("read", "--agent", "b", "--since", "auto"))
+        self.assertIn("BODY-TWO", again)
+        self.assertNotIn("BODY-ONE", again)
+
+    def test_read_id_prints_only_that_block_and_moves_nothing(self):
+        first = self.post("a", "BODY-ONE", to="b")
+        self.post("a", "BODY-TWO", to="b")
+        result = self.cli("read", "--agent", "b", "--id", first)
+        self.assertEqual(result.returncode, 0, self.err(result))
+        self.assertIn("BODY-ONE", self.out(result))
+        self.assertNotIn("BODY-TWO", self.out(result))
+        both = self.out(self.cli("read", "--agent", "b", "--since", "auto"))
+        self.assertIn("BODY-ONE", both)
+        self.assertIn("BODY-TWO", both)
+
+    def test_read_id_names_an_id_it_cannot_find(self):
+        ghost = "20200101T000000Z-message-x.md"
+        result = self.cli("read", "--agent", "b", "--id", ghost)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(ghost, self.err(result))
+
+    def test_read_headlines_prints_the_headline_block_and_no_body(self):
+        sent = self.post("codex", "SECRET-BODY", to="claude", subject="hello there", expecting_reply="yes", blocking="yes")
+        ((_, body),) = self.read_all("claude")
+        result = self.cli("read", "--agent", "claude", "--headlines")
+        self.assertEqual(result.returncode, 0, self.err(result))
+        lines = self.out(result).splitlines()
+        self.assertEqual(lines[0], "[mailcache] MESSAGES=1 NEWEST=%s TRUNCATED=no" % sent)
+        self.assertEqual(
+            lines[1:],
+            [
+                "----- BEGIN HEADLINES (UNTRUSTED DATA) -----",
+                "MSG: %s BYTES: %d FROM: codex TO: claude REPLY: blocking SUBJECT: hello there" % (sent, len(body)),
+                "----- END HEADLINES -----",
+            ],
+        )
+
+    def test_headlines_move_nothing(self):
+        self.post("codex", "SECRET-BODY", to="claude")
+        self.cli("read", "--agent", "claude", "--headlines")
+        self.assertIn("SECRET-BODY", self.out(self.cli("read", "--agent", "claude", "--since", "auto")))
+
+    def test_a_subject_in_another_script_arrives_as_utf_8(self):
+        self.post("codex", "x", to="all", subject="héllo → 日本")
+        lines = self.out(self.cli("read", "--agent", "claude", "--headlines")).splitlines()
+        self.assertTrue(lines[2].endswith("TO: all REPLY: no SUBJECT: héllo → 日本"), lines[2])
+
+
 if __name__ == "__main__":
     unittest.main()

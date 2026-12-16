@@ -443,5 +443,149 @@ class Caps(InProcess):
             mc.Daemon(self.dir, capacity=1 << 20, max_message=2 * KB, max_chat=4 * KB)
 
 
+class Cursors(InProcess):
+    def test_auto_continues_after_the_last_read(self):
+        daemon = self.daemon()
+        first, second = self.send(daemon, "a", "b"), self.send(daemon, "a", "b")
+        self.assertEqual(self.ids(daemon.read(agent="b", since="auto")), [first, second])  # no cursor yet: from the first message
+        third = self.send(daemon, "a", "b")
+        self.assertEqual(self.ids(daemon.read(agent="b", since="auto")), [third])
+        self.assertEqual(self.ids(daemon.read(agent="b", since="auto")), [])
+
+    def test_each_agent_has_its_own_cursor(self):
+        daemon = self.daemon()
+        first = self.send(daemon, "a", "all")
+        daemon.read(agent="b", since="auto")
+        second = self.send(daemon, "a", "all")
+        self.assertEqual(self.ids(daemon.read(agent="b", since="auto")), [second])
+        self.assertEqual(self.ids(daemon.read(agent="c", since="auto")), [first, second])
+
+    def test_a_read_without_bodies_or_with_last_moves_nothing(self):
+        daemon = self.daemon()
+        sent = [self.send(daemon, "a", "b") for _ in range(3)]
+        daemon.read(agent="b", with_bodies=False)
+        daemon.read(agent="b", last=2)
+        self.assertNotIn("b", daemon.cursors)
+        self.assertEqual(self.ids(daemon.read(agent="b", since="auto")), sent)
+
+    def test_read_by_id_returns_those_messages_and_moves_nothing(self):
+        daemon = self.daemon()
+        self.send(daemon, "a", "b")
+        other = self.send(daemon, "a", "c", body="not for b, and asked for by name")
+        reply = daemon.read(agent="b", ids=[other])
+        self.assertEqual(reply["items"], [(other, len(text("a", "c", body="not for b, and asked for by name")), text("a", "c", body="not for b, and asked for by name"))])
+        self.assertEqual(reply["missing"], [])
+        self.assertNotIn("b", daemon.cursors)
+
+    def test_read_by_id_finds_a_message_that_left_ram(self):
+        daemon = self.daemon()
+        old = self.send(daemon, "a", "b", body="old")
+        self.to_the_log(daemon)
+        new = self.send(daemon, "a", "b", body="new")
+        reply = daemon.read(agent="b", ids=[new, old])
+        self.assertEqual([(item[0], item[2]) for item in reply["items"]], [(old, text("a", "b", body="old")), (new, text("a", "b", body="new"))])
+
+    def test_an_id_that_does_not_exist_is_left_out_and_named(self):
+        daemon = self.daemon()
+        real = self.send(daemon, "a", "b")
+        ghost = "20200101T000000Z-message-x.md"
+        reply = daemon.read(agent="b", ids=[ghost, real])
+        self.assertEqual((self.ids(reply), reply["missing"]), ([real], [ghost]))
+
+    def test_something_that_is_not_an_id_is_refused(self):
+        daemon = self.daemon()
+        with self.assertRaises(mc.Refusal) as refused:
+            daemon.read(agent="b", ids=["nonsense"])
+        self.assertEqual(refused.exception.kind, "rejected")
+
+    def test_a_read_with_from_moves_nothing(self):
+        daemon = self.daemon()
+        from_a = self.send(daemon, "a", "b")
+        from_c = self.send(daemon, "c", "b")
+        self.assertEqual(self.ids(daemon.read(agent="b", only_from="a")), [from_a])
+        self.assertEqual(self.ids(daemon.read(agent="b", since="auto")), [from_a, from_c])
+
+    def test_a_complete_read_puts_the_cursor_at_the_newest_message_whoever_it_is_for(self):
+        daemon = self.daemon()
+        self.send(daemon, "a", "b")
+        other = self.send(daemon, "a", "c")
+        reply = daemon.read(agent="b", since="auto")
+        self.assertEqual((reply["cursor"], daemon.cursors["b"]), (other, other))
+
+    def test_a_read_that_finds_nothing_still_moves_past_what_is_not_for_you(self):
+        daemon = self.daemon()
+        other = self.send(daemon, "a", "c")
+        self.assertEqual(self.ids(daemon.read(agent="b", since="auto")), [])
+        self.assertEqual(daemon.cursors["b"], other)
+
+    def test_an_explicit_since_moves_the_cursor_forward(self):
+        daemon = self.daemon()
+        _, second, third = [self.send(daemon, "a", "b") for _ in range(3)]
+        self.assertEqual(self.ids(daemon.read(agent="b", since=second)), [third])
+        self.assertEqual(daemon.cursors["b"], third)
+        self.assertEqual(self.ids(daemon.read(agent="b", since="auto")), [])
+
+    def test_the_cursor_never_moves_backwards(self):
+        daemon = self.daemon()
+        sent = [self.send(daemon, "a", "b") for _ in range(3)]
+        daemon.read(agent="b", since="auto")
+        self.assertEqual(self.ids(daemon.read(agent="b", since="none")), sent)  # an explicit cursor works as it always did
+        self.assertEqual(daemon.cursors["b"], sent[-1])
+
+    def test_a_since_from_the_future_does_not_strand_the_agent(self):
+        daemon = self.daemon()
+        newest = self.send(daemon, "a", "b")
+        self.assertEqual(self.ids(daemon.read(agent="b", since="20990101T000000Z-message-x.md")), [])
+        self.assertEqual(daemon.cursors["b"], newest)
+        later = self.send(daemon, "a", "b")
+        self.assertEqual(self.ids(daemon.read(agent="b", since="auto")), [later])
+
+    def test_an_empty_mailbox_gives_no_cursor(self):
+        daemon = self.daemon()
+        reply = daemon.read(agent="b", since="auto")
+        self.assertEqual((self.ids(reply), reply["cursor"]), ([], ""))
+        self.assertNotIn("b", daemon.cursors)
+
+    def test_a_truncated_read_stops_the_cursor_at_what_was_delivered(self):
+        daemon = self.daemon(read_budget=3000)
+        sent = [daemon.post("a", "message", text("a", "b", body="x" * 1000))["id"] for _ in range(5)]
+        got, rounds = [], 0
+        while True:
+            reply = daemon.read(agent="b", since="auto")
+            got += self.ids(reply)
+            rounds += 1
+            if not reply["truncated"]:
+                break
+            self.assertEqual(daemon.cursors["b"], got[-1])
+        self.assertEqual(got, sent)
+        self.assertGreater(rounds, 1)
+
+    def test_every_move_is_saved_and_nothing_else_is(self):
+        daemon = self.daemon()
+        saved = []
+        daemon._save_cursors = lambda: saved.append(dict(daemon.cursors))
+        sent = self.send(daemon, "a", "b")
+        daemon.read(agent="b", since="auto")
+        self.assertEqual(saved, [{"b": sent}])
+        daemon.read(agent="b", since="auto")
+        daemon.read(agent="b", last=1)
+        daemon.read(agent="b", ids=[sent])
+        self.assertEqual(len(saved), 1)
+
+    def test_a_daemon_starts_with_the_cursors_it_loads(self):
+        first = self.daemon()
+        old, new = self.send(first, "a", "b"), self.send(first, "a", "b")
+        first.shutdown("test")
+
+        class Kept(mc.Daemon):
+            def _load_cursors(self):
+                return {"b": old}
+
+        second = Kept(self.dir, capacity=1 << 20, max_message=64 * KB, checkpoint_s=0, follow_up=lambda argv: None)
+        second.open()
+        self.addCleanup(self.wait_idle, second)
+        self.assertEqual(self.ids(second.read(agent="b", since="auto")), [new])
+
+
 if __name__ == "__main__":
     unittest.main()
