@@ -738,8 +738,14 @@ class HardKill(DaemonCase):
     """The daemon is killed outright. Its keeper process still holds the messages."""
 
     def wait_for_names(self, expected, seconds=60):
+        """Wait until the mailbox holds exactly these files and the keeper has left.
+
+        The names alone can be right too early. A keeper that takes the mailbox over deletes the
+        state file of the dead daemon before it writes its own, and for that moment a folder
+        that already held a log looks finished.
+        """
         deadline = time.monotonic() + seconds
-        while self.names() != expected:
+        while self.names() != expected or any(mc._pid_alive(pid) for pid in self.daemon.keepers):
             self.assertLess(time.monotonic(), deadline, "the mailbox holds %r" % self.names())
             time.sleep(0.1)
 
