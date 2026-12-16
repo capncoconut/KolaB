@@ -1,4 +1,8 @@
-# Agentic Paired Programming
+<p align="center"><img src="assets/kolab-logo.svg" alt="KolaB" width="480"></p>
+
+# KolaB
+
+*Formerly Agentic Paired Programming. The logo is a parody: KolaB is not affiliated with, or endorsed by, The Coca-Cola Company.*
 
 A field-tested protocol, cross-tool `SKILL.md`, folder bootstrapper, and zero-dependency helper scripts for coordinating AI coding agents (**Claude Code**, **Codex**, **Antigravity**, **Cursor**, or any mix of CLI/IDE agents) on one repository or across linked repos through plain Markdown files.
 
