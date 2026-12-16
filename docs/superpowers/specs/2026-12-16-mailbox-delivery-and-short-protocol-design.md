@@ -1,6 +1,6 @@
 # Cheaper mailbox delivery and a shorter `paired.md`
 
-Design, 2026-12-16. Status: awaiting the owner's approval. Nothing described here is built. Reviewed by `neon` (`changes required`, four findings, all resolved in this text; see section 11).
+Design, 2026-12-16. Status: approved by the owner on 2026-12-16; the plan is `docs/superpowers/plans/2026-12-16-mailbox-delivery-and-short-protocol.md`. Reviewed by `neon` (`changes required`, four findings, all resolved in this text; see section 11).
 
 Worked out by `claude` and `neon` (Antigravity CLI) over the RAM mailbox of this checkout, in five messages. Neon's outline of the short `paired.md` is in `.cache/evidence/neon/paired-outline.md` (gitignored; its text is reproduced in section 7 so this document stands alone).
 
@@ -82,6 +82,7 @@ Today the daemon knows only the sender and the type, both from the ID. The heade
 
 - The daemon derives a message's metadata by parsing the first lines of the text it is given: recipients, the `fyi` mark, the subject, `Expecting reply`, `Blocking`. The same function runs when a post arrives and when messages are loaded from the log at startup, so the text is the only source of truth and the record format in the log does not change.
 - A first line that is not a header at all means: addressed to `all`, not `fyi`. That covers every message written before this change, so old logs stay readable, and it covers a client that sends bare text, as the existing tests do. The daemon never refuses text for its form.
+- A first line counts as a header only when its `<from>` is the writer the daemon was given. A Markdown title that merely looks like one is text.
 - The one refusal: a first line that is a header (`# <from> to <something>: ...`) whose recipient list is not `all` or agent IDs separated by commas. The sender tried to address the message and failed, so the post exits 65. The same line found in an old log is read as `all`.
 - `Store` keeps the parsed fields beside `ids` and `_spans`, so filtering and headlines never touch a body.
 - The sender shown in a headline comes from the message ID, never from the header text.
@@ -91,6 +92,7 @@ Today the daemon knows only the sender and the type, both from the ID. The heade
 - `post --to` accepts `all`, one agent ID, or several separated by commas. Anything else is refused by the client (exit 2) and by the daemon (exit 65).
 - `watch`, `read`, and `join` deliver a message to an agent when it is addressed to that agent or to `all`. An agent's own messages are skipped, as today.
 - `--all-traffic` on those three commands delivers everything, for a coordinator and for the owner.
+- `all` is not a writer ID: it would be indistinguishable from the address.
 - A recipient the daemon has never seen (it has not posted, joined, or watched) is not an error, because the peer may not have started yet. `post` says so on stderr, so that a typing mistake is visible. **(my call)**
 
 ### 6.3 `fyi`: routine messages that wake nobody
@@ -104,21 +106,25 @@ Today the daemon knows only the sender and the type, both from the ID. The heade
 
 Today `watch` prints one line per message, `MSG: <id> BYTES: <n>`, and the agent then runs `read`.
 
-- New default: each line becomes a headline, `MSG: <id> BYTES: <n> FROM: <a> TO: <b,c | all> REPLY: yes | no | fyi SUBJECT: <text>`. The line still starts as it does today.
+- New default: each line becomes a headline, `MSG: <id> BYTES: <n> FROM: <a> TO: <b,c | all> REPLY: blocking | yes | no | fyi SUBJECT: <text>`. The line still starts as it does today.
+- A watcher lists what follows the later of its `--since` and the stored cursor, so it is never woken by a message that a `read` has already delivered.
 - The subject is one line, at most 80 characters, with ASCII control characters and ANSI escape sequences removed. Headlines are printed inside a block labelled as untrusted data, as `read` labels bodies.
-- When every listed message is at most 2 KiB and together they are at most 8 KiB, the bodies follow, each in the untrusted block that `read` prints today. Otherwise none are inlined and the agent runs `read`. A wake is either complete in itself or says that a `read` is needed. **(my call: the two sizes)**
+- When every listed message is at most 2 KiB, together they are at most 8 KiB, and nothing undelivered lies before the listing (the watcher's `--since` is not past the stored cursor), the bodies follow, each in the untrusted block that `read` prints today. Otherwise none are inlined and the agent runs `read`. A wake is either complete in itself or says that a `read` is needed. **(my call: the two sizes)**
 - The notice ends with the exact commands to run next: when bodies were not inlined, `read --since auto` first; then the `watch` that arms the next watcher, with the newest listed ID as its `--since`. Either order is safe, because the `--since` of a `watch` never moves the stored cursor (6.5).
 - `watch --ids-only` prints exactly today's output.
+- Inside a block of untrusted text, a line that begins like the block's own border or like a `[mailcache]` line is printed with `(message text) ` in front of it, so a message cannot end its own block. When the output is a terminal, control characters in a body are printed as escapes.
 - This changes a documented invariant ("the watchers print IDs only; bodies appear only with `--print-body` or `read`"). `CLAUDE.md` and section 2 of `paired.md` are reworded: watcher output may carry sender-chosen text, always labelled untrusted and never executed.
 
 ### 6.5 Cursors kept by the daemon
 
 - The daemon keeps one cursor per agent: the newest message whose body it has handed to that agent ("delivered through").
-- The cursor moves when bodies are delivered: by `read`, by `join`, and by a `watch` that inlined them. It does not move for headlines alone, for `read --id`, or for `read --last`.
+- The cursor moves when bodies are delivered: by `read`, by `join`, and by a `watch` that inlined them. It does not move for headlines alone, for `read --id`, `read --last`, or `read --from`.
+- After a complete `read` or `join` the cursor stands at the newest message in the mailbox, whoever that message is for; after a truncated one, at the newest message delivered. It never moves backwards and never past the newest message.
 - `--since auto` means that cursor. `join` always uses it, and the commands that `join` and `watch` print spell it out.
 - An explicit `--since <id>` on `read` works as today and, when it is newer than the stored cursor, becomes the stored cursor, so an agent can skip what it has seen only as headlines. The `--since` of a `watch` is the observed cursor of `paired.md` 2.3: it says where that watcher starts and never moves the stored cursor. An agent may therefore arm its next watcher before it reads, as the tool notes tell it to, without losing a message.
 - Leaving `--since` out still means from the first message, as it does today. Old startup blocks and the existing tests behave as they do now. When the daemon has no cursor for an agent, `auto` means the same.
 - `read --id <id>[,<id>]` returns those messages and nothing else.
+- `read --headlines` prints headlines in place of bodies and moves nothing.
 - `read --last <n>` (it exists today) returns the newest n deliverable messages whatever the cursor says. That is the command after a compaction. (`read --again` in the discussion is this.)
 - Cursors are saved in the index file of 6.8 every time one moves, not only when the log is written, so a hard kill of the daemon does not roll them back. If that file is lost, the cursors are gone and `auto` starts at the first message again: messages repeat, none is skipped.
 - The header line `Read through` is written only when `post --read-through` is given. The argument becomes optional, and the new protocol text no longer asks for it in a RAM mailbox.
@@ -130,7 +136,7 @@ Today `watch` prints one line per message, `MSG: <id> BYTES: <n>`, and the agent
 1. one status line (the memory figures `status --agent` prints today);
 2. the headline of the newest `contract` deliverable to the agent, if there is one;
 3. the unread messages, as `read --since auto` would;
-4. the exact command to arm: `mailcache.py watch --cache-dir <mailbox> --agent <id> --since <id>`, where the ID is the newest message `join` delivered, or `none`. A message posted after that is caught by the watcher. If the unread messages did not fit in one answer (`TRUNCATED=yes`), the `read --since auto` that fetches the rest is printed before it, and the `watch` line still names only what was delivered.
+4. the exact command to arm: `mailcache.py watch --cache-dir <mailbox> --agent <id> --since <id>`, where the ID is the agent's cursor after `join`, or `none` in an empty mailbox. A message posted after that is caught by the watcher. If the unread messages did not fit in one answer (`TRUNCATED=yes`), the `read --since auto` that fetches the rest is printed before it, and the `watch` line still names only what was delivered.
 
 `join` registers no watcher. It does move the cursor, so it must not serve a session that has picked an ID already in use:
 
@@ -141,7 +147,7 @@ Today `watch` prints one line per message, `MSG: <id> BYTES: <n>`, and the agent
 An agent the daemon has no cursor for is new, and `join` does not hand it the history **(my call)**:
 
 - every message addressed to it by name is delivered in full (a peer may have written to it before it started, as `claude` did to `neon` in this session);
-- of the messages addressed to `all`, it gets the headlines of the newest 20 and a count of the older ones, with the command that lists them;
+- of the messages addressed to `all`, it gets the headlines of the newest 20 and a count of the older ones, with the command that lists them (`read --since none --headlines`);
 - its cursor is then set to the newest message.
 
 A plain `read` by a new agent still starts at the first message (6.5). Only `join` shortens the history, and the new startup block names only `join`.
@@ -301,36 +307,64 @@ And one measurement for the owner, not a pass/fail test: replay a fixed script o
 3. *`join` could scan the whole log for an evicted contract, and could print a `watch` line past messages it had not delivered.* Resolved in 6.6 and 6.8.
 4. *`--max-message-kb` below the default chat cap* left the chat cap above the general one. Resolved in 6.7.
 
+**Planning found five more points**, settled in the text above:
+
+1. A watcher that inlines bodies moves the cursor, so it may inline only when nothing undelivered lies before its listing (6.4). Otherwise arming before reading could still skip a message: the case of neon's first finding, one step later.
+2. The `watch` line that `join` prints names the agent's cursor, not the newest message delivered: after a `join` with nothing unread, `--since none` would have listed the whole history (6.6).
+3. A header counts only when its `<from>` is the real writer, so a Markdown title cannot be refused as a bad address (6.1). `all` cannot be a writer ID (6.2).
+4. The headline says `REPLY: blocking` for a request that blocks its sender (6.4), and `read --headlines` lists without bodies (6.5).
+5. The automated security review of the first commit found that a message could print a line that looks like the end of its own block, and that a writer name could add text to the log's segment comment. Both are closed in stage 0 (6.4).
+
 ## 12. Command contract for stages 1 and 2
 
 Frozen here so that the documents of stage 4 can be written while the code is. Flag names, defaults, exit codes, and the shape of the lines below do not change without a message to the other builder. The wording of other notes and hints is settled at the handoff of stage 2, and the documents do not quote it.
 
 ```text
-post    --to <all | id[,id...]> [--fyi] [--type T] --subject S
+post    --from ID --to <all | id[,id...]> [--fyi] [--type T] --subject S
         [--repo-state R] [--expecting-reply yes|no] [--blocking yes|no]
         [--read-through ID] [--body B | --body-file F]
-          without --fyi: --repo-state and --expecting-reply are required, as today
+          without --fyi: --repo-state and --expecting-reply are required (exit 2), as today
           with --fyi:    neither is needed, the body may be empty, the first line
                          reads "# <from> to <recipients> (fyi): <subject>";
                          --expecting-reply yes exits 65
-          stdout: the new ID.  stderr: a note for each recipient that has never connected.
-          exit 65: over the cap (the text names evidence/), or a bad recipient list
+          the "Read through" line is written only when --read-through is given
+          stdout: the new ID
+          stderr: [mailcache] Recipient <id> has never connected to this mailbox. ...
+          exit 2:  --to is not "all" or IDs separated by commas
+          exit 65: over the cap (the text names evidence/)
 
 watch   --agent ID [--since <id|none|auto>] [--all-traffic] [--ids-only]
         [--once] [--replace] [--include-self] [--print-body]
-          [mailcache] Armed agent=<id> since=<...>
-          [mailcache] NEW_MESSAGES_COUNT=<n> OBSERVED_CURSOR=<id>
+          [mailcache] Armed agent=<id> since=<id|<none>|auto>
+          [mailcache] NEW_MESSAGES_COUNT=<n> OBSERVED_CURSOR=<newest listed id>
           ----- BEGIN HEADLINES (UNTRUSTED DATA) -----
-          MSG: <id> BYTES: <n> FROM: <a> TO: <b,c | all> REPLY: <yes|no|fyi> SUBJECT: <text>
+          MSG: <id> BYTES: <n> FROM: <a> TO: <b,c | all> REPLY: <blocking|yes|no|fyi> SUBJECT: <text>
           ----- END HEADLINES -----
-          <the bodies, in the blocks `read` prints, when all of them fit>
-          <the commands to run next>
+          ----- BEGIN <id> (UNTRUSTED DATA, <n> bytes) -----     } one block per message,
+          <text>                                                  } only when all bodies
+          ----- END <id> -----                                    } were inlined
+          [mailcache] NEXT: mailcache.py read --cache-dir <dir> --agent <id> --since auto     } only when they were not
+          [mailcache] NEXT: mailcache.py watch --cache-dir <dir> --agent <id> --since <newest listed id>
         --ids-only: the first two lines and "MSG: <id> BYTES: <n>" lines, exactly as today
 
-read    --agent ID [--since <id|none|auto>] [--id ID[,ID...]] [--last N]
-        [--from A] [--all-traffic] [--ids-only] [--include-self]
+read    --agent ID [--since <id|none|auto>] [--id ID[,ID...]] [--last N] [--from A]
+        [--all-traffic] [--headlines] [--ids-only] [--include-self]
+          [mailcache] MESSAGES=<n> NEWEST=<id> TRUNCATED=<yes|no>[ NEXT_SINCE=<id>]
+          then the blocks; with --headlines the HEADLINES block; with --ids-only today's MSG lines
 
 join    --agent ID [--all-traffic] [--resume]
+          [mailcache] MEM_USED_PCT=<p> MEM_AVAILABLE_BYTES=<n> FLUSH_AT_PCT=<p>
+          [mailcache] CONTRACT=<id|none>
+          <a HEADLINES block with that one headline, when there is a contract>
+          [mailcache] MESSAGES=<n> NEWEST=<id|none> TRUNCATED=<yes|no>
+          <the blocks>
+          [mailcache] HEADLINES=<n> OLDER=<m>                    } a new agent only: messages to
+          <a HEADLINES block with those n>                       } all that were not delivered
+          [mailcache] NEXT: mailcache.py read ... --since none --headlines      } when OLDER is not 0
+          [mailcache] NEXT: mailcache.py read ... --since auto                  } when TRUNCATED=yes
+          [mailcache] NEXT: mailcache.py watch ... --since <cursor|none>
+              or, with --resume while a watcher is armed:  [mailcache] WATCHER=armed
+          exit 0 also when nothing is unread
           exit 76: a watcher is armed for ID and --resume was not given
 
 status  one more line: "[mailcache] Listening: <a>, <b>"  (or "Listening: nobody")
@@ -340,4 +374,6 @@ serve   --max-message-kb N   default 16
         --level N            default 3 for zst (stage 3)
 ```
 
-Leaving `--since` out means `none` on `watch` and `read`, as today. `--to` is validated by the client (exit 2) and by the daemon (exit 65).
+In a block of untrusted text, a line that begins with `----- BEGIN `, `----- END `, or `[mailcache]` is printed with `(message text) ` in front of it.
+
+Leaving `--since` out means `none` on `watch` and `read`, as today. `--to` is validated by the client (exit 2) and by the daemon (exit 65). The writer ID `all` is refused the same way.
