@@ -13,6 +13,7 @@ sys.dont_write_bytecode = True
 
 import re
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -119,6 +120,105 @@ class FyiCli(Case):
         self.cli("post", "--from", "a", "--to", "b", "--fyi", "--subject", "ack")
         self.assertEqual(self.cli("watch", "--agent", "b", "--once").returncode, 1)
         self.assertIn("# a to b (fyi): ack", self.out(self.cli("read", "--agent", "b")))
+
+
+class CapsCli(Case):
+    serve_args = ("--capacity-mb", "1", "--checkpoint-minutes", "0")  # the caps are the defaults of `serve`
+    autostart = False
+    HEAD = "# a to b: s\n\n- **Repo / branch:** r\n- **Expecting reply:** no\n\n"
+
+    def sized_post(self, msg_type: str, size: int):
+        """Post a message of exactly `size` bytes, header included."""
+        body = self.tmp / "body.md"
+        body.write_text("x" * (size - len(self.HEAD) - 1), encoding="utf-8", newline="\n")
+        return self.cli(
+            "post", "--from", "a", "--to", "b", "--type", msg_type, "--subject", "s", "--repo-state", "r",
+            "--expecting-reply", "no", "--body-file", str(body),
+        )  # fmt: skip
+
+    def state(self) -> dict:
+        return mc._read_state(self.cache / "mailcache.json")
+
+    def test_the_defaults_are_16_kib_and_4_kib(self):
+        self.start_daemon()
+        self.assertEqual((self.state()["max_message_bytes"], self.state()["max_chat_bytes"]), (16 * KB, 4 * KB))
+
+    def test_a_message_one_byte_over_4_kib_exits_65(self):
+        self.start_daemon()
+        self.assertEqual(self.sized_post("message", 4 * KB).returncode, 0)
+        over = self.sized_post("message", 4 * KB + 1)
+        self.assertEqual(over.returncode, 65, self.err(over))
+        self.assertIn("evidence/", self.err(over))
+        self.assertIn("4 KiB", self.err(over))
+        self.assertEqual(self.status()["total_messages"], 1)
+        ((_, body),) = self.read_all("b")
+        self.assertEqual(len(body), 4 * KB)
+
+    def test_a_contract_of_16_kib_is_accepted_and_one_byte_more_is_not(self):
+        self.start_daemon()
+        self.assertEqual(self.sized_post("contract", 16 * KB).returncode, 0)
+        over = self.sized_post("contract", 16 * KB + 1)
+        self.assertEqual(over.returncode, 65, self.err(over))
+        self.assertIn("evidence/", self.err(over))
+        self.assertEqual(self.status()["total_messages"], 1)
+
+    def test_the_daemon_refuses_what_a_client_did_not_check(self):
+        self.start_daemon()
+        with self.assertRaises(mc.CliError) as refused:
+            self.raw_post("a", b"x" * (4 * KB + 1))
+        self.assertEqual(refused.exception.code, 65)
+        self.assertEqual(self.raw_post("a", b"x" * (4 * KB + 1), msg_type="review")["total_messages"], 1)
+
+    def test_max_message_kb_2_caps_chat_at_2_kib(self):
+        self.start_daemon("--max-message-kb", "2")
+        self.assertEqual((self.state()["max_message_bytes"], self.state()["max_chat_bytes"]), (2 * KB, 2 * KB))
+        self.assertEqual(self.sized_post("message", 2 * KB + 1).returncode, 65)
+
+    def test_a_chat_cap_above_the_general_cap_exits_78(self):
+        proc = self.start_daemon("--max-message-kb", "2", "--max-chat-kb", "4", expect_running=False)
+        self.assertEqual(proc.wait(30), 78)
+        self.assertIn("--max-chat-kb", proc.out_path.read_text(encoding="utf-8", errors="replace"))
+        self.assertEqual(self.names(), [])
+
+
+class FileModeCaps(unittest.TestCase):
+    HEAD = "# a to b: s\n\n- **Repo / branch:** r\n- **Read through:** `none`\n- **Expecting reply:** no\n\n"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.cache = Path(self._tmp.name) / ".cache"
+        self.cache.mkdir()
+
+    def sized_post(self, msg_type: str, size: int):
+        body = Path(self._tmp.name) / "body.md"
+        body.write_text("x" * (size - len(self.HEAD) - 1), encoding="utf-8", newline="\n")
+        return subprocess.run(
+            [
+                sys.executable, "-B", str(harness.SCRIPTS / "post_message.py"), "--cache-dir", str(self.cache),
+                "--from", "a", "--to", "b", "--type", msg_type, "--subject", "s", "--repo-state", "r",
+                "--read-through", "none", "--expecting-reply", "no", "--body-file", str(body), "--skip-gitignore-check",
+            ],
+            capture_output=True,
+            timeout=60,
+        )  # fmt: skip
+
+    def files(self) -> list:
+        return sorted(self.cache.iterdir())
+
+    def test_post_message_py_refuses_a_message_one_byte_over_4_kib(self):
+        self.assertEqual(self.sized_post("message", 4 * KB).returncode, 0)
+        self.assertEqual([path.stat().st_size for path in self.files()], [4 * KB])
+        over = self.sized_post("message", 4 * KB + 1)
+        self.assertEqual(over.returncode, 65, over.stderr)
+        self.assertIn(b"evidence/", over.stderr)
+        self.assertEqual(len(self.files()), 1)
+
+    def test_post_message_py_takes_a_contract_of_16_kib_and_refuses_one_byte_more(self):
+        self.assertEqual(self.sized_post("contract", 16 * KB).returncode, 0)
+        over = self.sized_post("contract", 16 * KB + 1)
+        self.assertEqual(over.returncode, 65, over.stderr)
+        self.assertEqual(len(self.files()), 1)
 
 
 if __name__ == "__main__":

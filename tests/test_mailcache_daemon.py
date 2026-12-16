@@ -111,7 +111,7 @@ def stop_keeper_of(cache, daemon_pid):
 
 
 class DaemonCase(unittest.TestCase):
-    serve_args = ("--capacity-mb", "1", "--max-message-kb", "64", "--checkpoint-minutes", "0")
+    serve_args = ("--capacity-mb", "1", "--max-message-kb", "64", "--max-chat-kb", "64", "--checkpoint-minutes", "0")
     autostart = True
 
     def setUp(self):
@@ -511,7 +511,7 @@ class MemoryAndFlush(DaemonCase):
 
 
 class NeverFlushesEarly(DaemonCase):
-    serve_args = ("--capacity-mb", "1", "--max-message-kb", "64", "--checkpoint-minutes", "0", "--flush-at", "100")
+    serve_args = ("--capacity-mb", "1", "--max-message-kb", "64", "--max-chat-kb", "64", "--checkpoint-minutes", "0", "--flush-at", "100")
 
     def test_a_post_that_does_not_fit_waits_for_the_log_write_and_then_succeeds(self):
         posted = []
@@ -524,7 +524,7 @@ class NeverFlushesEarly(DaemonCase):
 
 
 class Checkpoint(DaemonCase):
-    serve_args = ("--capacity-mb", "1", "--max-message-kb", "64", "--checkpoint-minutes", "0.05")
+    serve_args = ("--capacity-mb", "1", "--max-message-kb", "64", "--max-chat-kb", "64", "--checkpoint-minutes", "0.05")
 
     def test_unwritten_messages_are_written_after_the_interval_without_any_agent_asking(self):
         # This bounds what a crash can lose even when every agent is idle.

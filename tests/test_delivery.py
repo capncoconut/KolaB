@@ -413,5 +413,35 @@ class Fyi(InProcess):
         self.assertEqual(self.listed(event), [note, real])
 
 
+class Caps(InProcess):
+    def test_a_daemon_object_keeps_one_limit_unless_given_two(self):
+        daemon = self.daemon(max_message=64 * KB)
+        self.assertEqual(daemon.max_chat, 64 * KB)
+        daemon.post("a", "message", b"x" * (64 * KB))
+
+    def test_a_message_over_the_chat_cap_is_refused(self):
+        daemon = self.daemon(max_message=16 * KB, max_chat=4 * KB)
+        daemon.post("a", "message", b"x" * (4 * KB))
+        with self.assertRaises(mc.Refusal) as refused:
+            daemon.post("a", "message", b"x" * (4 * KB + 1))
+        self.assertEqual(refused.exception.kind, "rejected")
+        self.assertIn("evidence/", str(refused.exception))
+        self.assertIn("4 KiB", str(refused.exception))
+        self.assertEqual(daemon.total, 1)
+
+    def test_every_other_type_may_be_as_large_as_the_general_cap(self):
+        daemon = self.daemon(max_message=16 * KB, max_chat=4 * KB)
+        for msg_type in ("contract", "handoff", "review", "study"):
+            daemon.post("a", msg_type, b"x" * (16 * KB))
+            with self.assertRaises(mc.Refusal) as refused:
+                daemon.post("a", msg_type, b"x" * (16 * KB + 1))
+            self.assertIn("16 KiB", str(refused.exception))
+        self.assertEqual(daemon.total, 4)
+
+    def test_a_chat_cap_above_the_general_cap_is_a_configuration_error(self):
+        with self.assertRaises(mc.ConfigError):
+            mc.Daemon(self.dir, capacity=1 << 20, max_message=2 * KB, max_chat=4 * KB)
+
+
 if __name__ == "__main__":
     unittest.main()

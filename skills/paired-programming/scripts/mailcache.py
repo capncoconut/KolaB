@@ -1210,6 +1210,10 @@ def _mib(size: int) -> str:
     return "%.1f MiB" % (size / MIB)
 
 
+def _kib(size: int) -> str:
+    return "%g KiB" % (size / 1024)
+
+
 def _label(text) -> str:
     """A name as it may stand in a comment of the log and in a line on the owner's terminal.
 
@@ -1219,10 +1223,15 @@ def _label(text) -> str:
     return re.sub(r"[^A-Za-z0-9_:.-]", "_", str(text))[:80] or "_"
 
 
-def _too_large_text(size: int, limit: int) -> str:
+DEFAULT_MAX_MESSAGE_KB = 16  # the largest post of any type, header included
+DEFAULT_MAX_CHAT_KB = 4  # the largest post of type `message`
+
+
+def _too_large_text(size: int, limit: int, msg_type: str = "message") -> str:
     return (
-        "This message is %d KiB; the mailbox accepts at most %d KiB per message. Put bulky tables, logs and raw "
-        "output in your evidence/<attempt>/ directory and link them by path." % (-(-size // 1024), limit // 1024)
+        "Nothing was posted: this %s is %d bytes with its header, and a post of that type may be at most %d KiB. "
+        "Put bulky tables, logs and raw output in your evidence/<attempt>/ directory and post the path."
+        % (msg_type, size, limit // 1024)
     )
 
 
@@ -1594,9 +1603,12 @@ class Daemon:
         follow_up=None,
         signal_grace_s: float = 10.0,
         shared: bool = False,
+        max_chat: int | None = None,
     ) -> None:
         if not 0 < keep < flush_at <= 1:
             raise ConfigError("Need 0 < keep < flush-at <= 100%.")
+        if max_chat is not None and max_chat > max_message:
+            raise ConfigError("--max-chat-kb is larger than --max-message-kb: the limit for type `message` cannot be above the limit for every post.")
         if capacity * keep + max_message + RECORD_OVERHEAD > capacity:
             raise ConfigError("The per-message limit is too large for this buffer; raise --capacity-mb or lower --max-message-kb.")
         self.cache_dir = Path(cache_dir).resolve()
@@ -1617,6 +1629,7 @@ class Daemon:
             except OSError as exc:  # /dev/shm is too small, for one: serve from private memory
                 self.no_keeper = "%s of shared memory could not be allocated (%s)" % (_mib(int(capacity)), exc)
         self.store = Store(capacity, max_message, shared=self.memory)
+        self.max_chat = int(max_message if max_chat is None else max_chat)  # the limit for type `message`; the store holds the general one
         self.flush_at_bytes = int(capacity * flush_at)
         self.keep_bytes = int(capacity * keep)
         self.checkpoint_s = checkpoint_s
@@ -1682,6 +1695,7 @@ class Daemon:
             "started_utc": _utc_text(),
             "capacity_bytes": self.store.capacity,
             "max_message_bytes": self.store.max_message,
+            "max_chat_bytes": self.max_chat,
             "log": self.log.archive.name,
             "memory": self.memory.name if self.memory is not None else "",
             "role": self.role,
@@ -2053,8 +2067,9 @@ class Daemon:
             raise Refusal("rejected", "Empty message.")
         if sender == "all":
             raise Refusal("rejected", _ALL_IS_NO_ID)
-        if len(body) > self.store.max_message:
-            raise Refusal("rejected", _too_large_text(len(body), self.store.max_message))
+        limit = self.max_chat if msg_type == "message" else self.store.max_message
+        if len(body) > limit:
+            raise Refusal("rejected", _too_large_text(len(body), limit, msg_type))
         meta = parse_meta(sender, body, strict=True)  # refuses a first line that fails to address the message
         with self.cond:
             if self.stopping:
@@ -2799,9 +2814,9 @@ def cmd_post(parser, args) -> int:
         lines += ["", body_text]
     content = "\n".join(lines + [""]).encode("utf-8")
     state = _read_state(args.cache_dir.resolve() / STATE_NAME) or {}
-    limit = state.get("max_message_bytes")
+    limit = state.get("max_chat_bytes" if args.msg_type == "message" else "max_message_bytes")
     if isinstance(limit, int) and len(content) > limit:
-        raise CliError(EXIT_REJECTED, _too_large_text(len(content), limit))
+        raise CliError(EXIT_REJECTED, _too_large_text(len(content), limit, args.msg_type))
     reply, _ = call(args.cache_dir, "post", content, sender=sender, type=args.msg_type)
     _note_write(reply)
     for name in reply.get("unknown") or ():
@@ -3256,6 +3271,16 @@ _LEGACY_FILE_RE = re.compile(r"^\d{8}T\d{6}Z-[a-z0-9_-]+-[a-z0-9_-]+\.md$")
 
 
 def cmd_serve(parser, args) -> int:
+    max_message = int(args.max_message_kb * 1024)
+    if args.max_chat_kb is None:
+        max_chat = min(DEFAULT_MAX_CHAT_KB * 1024, max_message)
+    else:
+        max_chat = int(args.max_chat_kb * 1024)
+        if max_chat > max_message:
+            raise ConfigError(
+                "--max-chat-kb %g is larger than --max-message-kb %g: the limit for type `message` cannot be above "
+                "the limit for every post. Nothing was started." % (args.max_chat_kb, args.max_message_kb)
+            )
     cache_dir = args.cache_dir.resolve()
     cache_dir.mkdir(parents=True, exist_ok=True)
     if not args.skip_gitignore_check:
@@ -3266,7 +3291,8 @@ def cmd_serve(parser, args) -> int:
         capacity=int(args.capacity_mb * MIB),
         flush_at=args.flush_at / 100.0,
         keep=args.keep / 100.0,
-        max_message=int(args.max_message_kb * 1024),
+        max_message=max_message,
+        max_chat=max_chat,
         checkpoint_s=args.checkpoint_minutes * 60.0,
         codec=args.codec,
         level=args.level,
@@ -3304,6 +3330,10 @@ def cmd_serve(parser, args) -> int:
                     "The daemon also writes unwritten messages once they have waited %g minutes, so a power cut loses at most that much."
                     % args.checkpoint_minutes
                 )
+            _say(
+                "A post of type message may be %s with its header, any other post %s. Larger content belongs in a file, and the post names its path."
+                % (_kib(daemon.max_chat), _kib(daemon.store.max_message))
+            )
             if daemon.memory is None:
                 _say("No keeper process, because %s. If this daemon is killed, the messages not yet written are lost." % daemon.no_keeper)
             codec = daemon.log.codec
@@ -3343,7 +3373,12 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--capacity-mb", type=float, default=100.0, help="RAM allocated for messages (default: 100).")
     serve.add_argument("--flush-at", type=float, default=90.0, help="Percent full at which the next agent check writes the log (default: 90).")
     serve.add_argument("--keep", type=float, default=25.0, help="Percent of the buffer kept in RAM after such a write (default: 25).")
-    serve.add_argument("--max-message-kb", type=float, default=1024.0, help="Largest single message accepted (default: 1024).")
+    serve.add_argument(
+        "--max-message-kb", type=float, default=float(DEFAULT_MAX_MESSAGE_KB), help="Largest post of any type, header included (default: %d)." % DEFAULT_MAX_MESSAGE_KB
+    )
+    serve.add_argument(
+        "--max-chat-kb", type=float, default=None, help="Largest post of type message (default: %d, or --max-message-kb if that is smaller)." % DEFAULT_MAX_CHAT_KB
+    )
     serve.add_argument("--checkpoint-minutes", type=float, default=15.0, help="Also write unwritten messages after this long; 0 disables (default: 15).")
     serve.add_argument("--codec", choices=("auto", "zst", "xz"), default="auto", help="Compression of a new log, which is a tar archive either way (default: zst if this machine can, else xz).")
     serve.add_argument("--level", type=int, default=None, help="Compression level (default: 19 for zst, 6 for xz).")
