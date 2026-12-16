@@ -535,6 +535,28 @@ class Cursors(InProcess):
         self.assertEqual(daemon.cursors["b"], third)
         self.assertEqual(self.ids(daemon.read(agent="b", since="auto")), [])
 
+    def test_reading_again_from_the_start_does_not_move_the_cursor_back(self):
+        daemon = self.daemon(read_budget=3000)
+        sent = [self.send(daemon, "a", "b", body="x" * 1000) for _ in range(5)]
+        got = []
+        while len(got) < 5:
+            got += self.ids(daemon.read(agent="b", since="auto"))
+        self.assertEqual((got, daemon.cursors["b"]), (sent, sent[-1]))
+        again = daemon.read(agent="b", since="none")  # stops early: its newest message is older than the cursor
+        self.assertTrue(again["truncated"])
+        self.assertLess(self.ids(again)[-1], sent[-1])
+        self.assertEqual((again["cursor"], daemon.cursors["b"]), (sent[-1], sent[-1]))
+
+    def test_no_caller_can_put_a_cursor_past_the_newest_message(self):
+        daemon = self.daemon()
+        with daemon.cond:
+            daemon._advance("b", "29991231T235959Z-message-a.md")
+        self.assertNotIn("b", daemon.cursors)  # an empty mailbox has no newest message
+        sent = self.send(daemon, "a", "b")
+        with daemon.cond:
+            daemon._advance("b", "29991231T235959Z-message-a.md")
+        self.assertEqual(daemon.cursors["b"], sent)
+
     def test_the_cursor_never_moves_backwards(self):
         daemon = self.daemon()
         sent = [self.send(daemon, "a", "b") for _ in range(3)]

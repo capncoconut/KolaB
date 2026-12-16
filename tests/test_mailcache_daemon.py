@@ -9,6 +9,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import errno
 import hashlib
 import importlib.util
 import io
@@ -954,7 +955,14 @@ class PosixTerminal(DaemonCase):
         while self.shown.count(text.encode()) < times:
             self.assertLess(time.monotonic(), deadline, "never shown %d times: %r\n--- screen ---\n%s" % (times, text, self.shown.decode(errors="replace")))
             if select.select([self.master], [], [], 0.2)[0]:
-                self.shown += os.read(self.master, 65536)
+                try:
+                    self.shown += os.read(self.master, 65536)
+                except OSError as exc:
+                    # Between the death of a daemon and its keeper opening the terminal, no process holds
+                    # the other end, and Linux answers a read with EIO. A terminal window would still be there.
+                    if exc.errno != errno.EIO:
+                        raise
+                    time.sleep(0.02)
         return self.shown.decode(errors="replace")
 
     def test_sigterm_writes_at_once_then_asks_and_n_keeps_serving_and_enter_stops(self):
