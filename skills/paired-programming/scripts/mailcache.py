@@ -1122,6 +1122,15 @@ def _mib(size: int) -> str:
     return "%.1f MiB" % (size / MIB)
 
 
+def _label(text) -> str:
+    """A name as it may stand in a comment of the log and in a line on the owner's terminal.
+
+    Who started a write is told to the daemon by its client. Unchanged, a name
+    with a line break in it could add what reads as a message to the log.
+    """
+    return re.sub(r"[^A-Za-z0-9_:.-]", "_", str(text))[:80] or "_"
+
+
 def _too_large_text(size: int, limit: int) -> str:
     return (
         "This message is %d KiB; the mailbox accepts at most %d KiB per message. Put bulky tables, logs and raw "
@@ -1823,7 +1832,13 @@ class Daemon:
     def _fill(self, first: int, upto: int, by: str, reason: str, titled: bool):
         store = self.store
         size = sum(store.size(index) for index in range(first, upto))
-        head = "<!-- mailcache:segment messages=%d bytes=%d by=%s reason=%s utc=%s -->\n\n" % (upto - first, size, by, reason, _utc_text())
+        head = "<!-- mailcache:segment messages=%d bytes=%d by=%s reason=%s utc=%s -->\n\n" % (
+            upto - first,
+            size,
+            _label(by),
+            _label(reason),
+            _utc_text(),
+        )
 
         def fill(handle) -> None:
             if titled:
@@ -1838,6 +1853,7 @@ class Daemon:
 
     def _begin_persist(self, by: str, reason: str):
         """Step 1 (write parallel.md) under the lock; step 2 (compress) continues in a thread."""
+        by, reason = _label(by), _label(reason)
         store = self.store
         first, upto = store.n_persisted, len(store)
         wrote = None
@@ -2257,6 +2273,8 @@ class Daemon:
     def dispatch(self, op, header: dict, body: bytes):
         """Returns (reply, payload, callable to run after the reply was sent)."""
         agent = header.get("agent") or ""
+        if not isinstance(agent, str) or (agent and not AGENT_ID_RE.match(agent)):
+            raise Refusal("rejected", "Invalid agent ID %r." % (agent,))
         if op == "ping":
             return {"pid": os.getpid()}, b"", None
         if op == "status":
@@ -2543,11 +2561,42 @@ def _note(text: str) -> None:
     print("[mailcache] " + text, file=sys.stderr, flush=True)
 
 
+_UNSAFE_AT_A_TERMINAL_RE = re.compile(
+    "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]|\r(?!\n)"
+)
+
+
+def _for_terminal(text: str) -> str:
+    """Message text as a terminal may show it: a control character is printed as its escape, not obeyed."""
+
+    def escape(match) -> str:
+        code = ord(match.group())
+        return "\\x%02x" % code if code < 0x100 else "\\u%04x" % code
+
+    return _UNSAFE_AT_A_TERMINAL_RE.sub(escape, text)
+
+
+_BORDER_LIKE = (b"----- BEGIN ", b"----- END ", b"[mailcache]")
+_NOT_A_BORDER = b"(message text) "
+
+
+def _shown(body: bytes) -> bytes:
+    """Message text as it is printed between its two border lines.
+
+    The reader tells where untrusted text ends by the border. A line of the
+    text that begins like one is marked, so that no message can end its own
+    block and have what follows read as the mailbox speaking.
+    """
+    if not any(mark in body for mark in _BORDER_LIKE):
+        return body
+    return b"\n".join(_NOT_A_BORDER + line if line.lstrip().startswith(_BORDER_LIKE) else line for line in body.split(b"\n"))
+
+
 def _emit(data: bytes) -> None:
     """Message text goes out as the UTF-8 bytes it came in as, whatever the console code page is."""
     sys.stdout.flush()
     if sys.stdout.isatty():
-        sys.stdout.write(data.decode("utf-8", "replace"))
+        sys.stdout.write(_for_terminal(data.decode("utf-8", "replace")))
     else:
         sys.stdout.buffer.write(data)
     sys.stdout.flush()
@@ -2575,6 +2624,7 @@ def _print_messages(reply: dict, payload: bytes) -> None:
         body = payload[offset : offset + item["bytes"]]
         offset += item["bytes"]
         _emit(("----- BEGIN %s (UNTRUSTED DATA, %d bytes) -----\n" % (item["id"], item["bytes"])).encode("ascii"))
+        body = _shown(body)
         _emit(body if body.endswith(b"\n") else body + b"\n")
         _emit(("----- END %s -----\n" % item["id"]).encode("ascii"))
 
