@@ -348,6 +348,42 @@ class MemberIndexInProcess(delivery.InProcess):
         mc._write_atomic = real
         self.assertEqual(self.ids(d.read(agent="b", since="auto")), [])
 
+    def test_refused_replace_does_not_stall_later_cursor_moves_and_cleans_tmp(self):
+        said = []
+        d = self.daemon(capacity=128 * KB, max_message=16 * KB, say=said.append)
+        m1 = self.send(d, "a", to="b", body="one")
+        real_replace = os.replace
+        refuse = [True]
+
+        def failing_replace(src, dst):
+            if refuse[0] and Path(dst).name == mc.INDEX_NAME:
+                raise PermissionError(13, "Access is denied")
+            return real_replace(src, dst)
+
+        os.replace = failing_replace
+        self.addCleanup(setattr, os, "replace", real_replace)
+        # First failure triggers the one-time warning and removes parallel.md.index.tmp.
+        self.assertEqual(self.ids(d.read(agent="b", since="auto")), [m1])
+        self.assertFalse((self.dir / (mc.INDEX_NAME + ".tmp")).exists())
+        self.assertTrue(d._index_write_warned)
+        # Second and third cursor moves must return in well under a second (no 5s retry stall) and leave no .tmp.
+        for body in ("two", "three"):
+            mid = self.send(d, "a", to="b", body=body)
+            started = time.monotonic()
+            self.assertEqual(self.ids(d.read(agent="b", since="auto")), [mid])
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 1.0, f"Cursor move stalled for {elapsed:.2f}s while index replace was refused")
+            self.assertFalse((self.dir / (mc.INDEX_NAME + ".tmp")).exists())
+        warnings = [s for s in said if mc.INDEX_NAME in s]
+        self.assertEqual(len(warnings), 1)
+        # First write that succeeds clears the warning and persists the latest cursor.
+        refuse[0] = False
+        m4 = self.send(d, "a", to="b", body="four")
+        self.assertEqual(self.ids(d.read(agent="b", since="auto")), [m4])
+        self.assertFalse(d._index_write_warned)
+        idx = json.loads((self.dir / mc.INDEX_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(idx["cursors"].get("b"), m4)
+
     def test_unwritable_index_does_not_stop_finish_persist_or_eviction(self):
         said = []
         d = self.daemon(capacity=8 * KB, max_message=4 * KB, keep=0.25, flush_at=0.50, say=said.append)

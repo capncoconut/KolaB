@@ -1004,13 +1004,16 @@ def _open_private(path: Path, flags: int):
     return open(os.open(path, flags | os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600), "ab" if flags & os.O_APPEND else "wb")
 
 
+_write_atomic_local = threading.local()
+
+
 def _write_atomic(path: Path, fill) -> None:
     tmp = path.with_name(path.name + ".tmp")
     with _open_private(tmp, os.O_TRUNC) as handle:
         fill(handle)
         handle.flush()
         os.fsync(handle.fileno())
-    _retry(lambda: os.replace(tmp, path))
+    _retry(lambda: os.replace(tmp, path), seconds=getattr(_write_atomic_local, "retry_seconds", 5.0))
 
 
 _MEMBER_OFFSET_RE = re.compile(r"^parallel-(\d+)\.md$")
@@ -2122,6 +2125,10 @@ class Daemon:
         The index is a cache: an unwritable index must never fail a delivery,
         startup, or log write. Warn the owner once and continue.
         """
+        tmp = self.index_path.with_name(self.index_path.name + ".tmp")
+        prev_retry = getattr(_write_atomic_local, "retry_seconds", 5.0)
+        if self._index_write_warned:
+            _write_atomic_local.retry_seconds = 0.0
         try:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             payload = {
@@ -2136,10 +2143,16 @@ class Daemon:
             encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
             _write_atomic(self.index_path, lambda handle: handle.write(encoded))
         except OSError as exc:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
             if not self._index_write_warned:
                 self._index_write_warned = True
                 self.say("Could not write %s (%s). Continuing without saving the index." % (INDEX_NAME, exc))
             return False
+        finally:
+            _write_atomic_local.retry_seconds = prev_retry
         self._index_write_warned = False
         return True
 
