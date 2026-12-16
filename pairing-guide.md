@@ -37,7 +37,7 @@ python C:\Users\Public\Documents\Github\pair\scripts\init_pairing.py C:\path\to\
 
 ```bash
 # bash (macOS / Linux / WSL)
-python3 /path/to/agentic-paired-programming/scripts/init_pairing.py /path/to/your/repo --env-var MYPROJ_AGENT_CACHE
+python3 /path/to/KolaB/scripts/init_pairing.py /path/to/your/repo --env-var MYPROJ_AGENT_CACHE
 ```
 
 What `init_pairing.py` sets up in your target folder:
