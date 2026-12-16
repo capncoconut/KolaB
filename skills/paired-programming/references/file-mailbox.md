@@ -23,7 +23,7 @@ Files named `<type>-<agent>-<timestamp>.md` are legacy history.
 
 ## Writing safely
 
-- **Verify gitignore before your first write.** Never commit mailbox files. `post_message.py` checks `git check-ignore` automatically unless `--skip-gitignore-check` is passed.
+- **Verify gitignore before your first write.** Never commit mailbox files. `post_message.py` checks `git check-ignore` automatically unless `--skip-gitignore-check` is passed. If you cannot reach the single primary mailbox path, tell the human owner.
 - **Append-only with exclusive creation.** Each file has one writer. Never edit or delete an existing mailbox file, including your own — post corrections in a new file. Create files exclusively (`open(..., "x")`) so same-second timestamps never overwrite an existing file; if a filename already exists, advance the timestamp by 1 second (or append `-01`, `-02`) and retry. `post_message.py` handles this automatically.
 - **Size caps:** `post_message.py` enforces fixed limits of **4 KiB** for `message` and **16 KiB** for all other types (header included). Larger posts exit 65 and write no file; put bulky tables, logs, images, and raw outputs in `evidence/<attempt>/` and link them by path.
 
@@ -60,4 +60,4 @@ Start or verify **one** quiet background watcher (`watch_mailbox.py`) **before**
 - Ignores your own `*-<agent>.md` files, `paired.md`, and `.tmp` files.
 - Waits for a stable non-zero file size before exiting 0 with the new filenames and paths (bodies appear only with `--print-body` and are never executed).
 - Exits 78 if the mailbox is (or becomes) a RAM mailbox.
-- Rearm immediately past the newest observed filename after every wake, and rescan the directory to close any gap.
+- Rearm immediately past the newest observed filename after every wake, and rescan the directory to close any gap. Verify that watcher exits actually wake your session.

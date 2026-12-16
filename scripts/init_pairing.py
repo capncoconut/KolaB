@@ -40,17 +40,48 @@ def _install_skill(src_skill: Path, dst_skill: Path) -> None:
     shutil.copytree(src_skill, dst_skill)
 
 
+def _is_shared_mailbox_heading(raw_line: str) -> bool:
+    line = raw_line.rstrip()
+    stripped = line.lstrip(" ")
+    if len(line) - len(stripped) > 3:
+        return False
+    return stripped == "## Shared Mailbox" or stripped.startswith("## Shared Mailbox ")
+
+
+def _fence_marker(raw_line: str) -> str | None:
+    line = raw_line.rstrip()
+    stripped = line.lstrip(" ")
+    if len(line) - len(stripped) > 3:
+        return None
+    for ch in ("`", "~"):
+        if stripped.startswith(ch * 3):
+            n = len(stripped) - len(stripped.lstrip(ch))
+            rest = stripped[n:]
+            if ch == "`" and "`" in rest:
+                return None  # inline triple-backtick code span, not a fenced block
+            return ch * n
+    return None
+
+
 def _has_shared_mailbox_heading(text: str) -> bool:
-    in_fence = False
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line.startswith(("```", "~~~")):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        if line == "## Shared Mailbox" or line.startswith("## Shared Mailbox "):
-            return True
+    lines = text.lstrip("\ufeff").splitlines()
+    fence: str | None = None
+    for raw in lines:
+        if fence is None:
+            opened = _fence_marker(raw)
+            if opened is not None:
+                fence = opened
+                continue
+            if _is_shared_mailbox_heading(raw):
+                return True
+        else:
+            line = raw.rstrip()
+            stripped = line.lstrip(" ")
+            if len(line) - len(stripped) <= 3 and stripped.startswith(fence) and stripped.strip(fence[0]) == "":
+                fence = None
+    if fence is not None:
+        # Unclosed fence: do not hide a real heading that appears later in the file.
+        return any(_is_shared_mailbox_heading(raw) for raw in lines)
     return False
 
 
@@ -58,7 +89,7 @@ def _upsert_rule(dest: Path, block: str) -> str:
     if not dest.exists():
         dest.write_text(block, encoding="utf-8", newline="\n")
         return "created"
-    cur = dest.read_text(encoding="utf-8")
+    cur = dest.read_text(encoding="utf-8-sig")
     if _has_shared_mailbox_heading(cur):
         return "unchanged (already contains Shared Mailbox block)"
     dest.write_text(cur.rstrip("\n") + "\n\n" + block, encoding="utf-8", newline="\n")

@@ -23,12 +23,12 @@ REFS_DIR = SKILL_DIR / "references"
 TEMPLATES_DIR = ROOT / "templates"
 INSTALLER = ROOT / "scripts" / "init_pairing.py"
 
-# Baseline sizes at 1f604fb (CRLF on Windows, LF in git blobs).
-SKILL_MAX_BYTES = 7531
+# Normalized LF byte baselines at 1f604fb (git blob sizes), so Windows and Linux enforce the same cap.
+SKILL_MAX_LF_BYTES = 7438
 AGENTS_TEMPLATE_MAX_LINES = 12
-AGENTS_TEMPLATE_MAX_BYTES = 1381
+AGENTS_TEMPLATE_MAX_LF_BYTES = 1369
 CLAUDE_TEMPLATE_MAX_LINES = 7
-CLAUDE_TEMPLATE_MAX_BYTES = 844
+CLAUDE_TEMPLATE_MAX_LF_BYTES = 837
 
 # Every flag mailcache.py accepts at 1f604fb plus the frozen Stage 1-2/3 contract (spec section 12).
 ALLOWED_MAILCACHE_FLAGS = frozenset(
@@ -85,6 +85,10 @@ ALLOWED_MAILCACHE_FLAGS = frozenset(
         "--detach",
     }
 )
+
+
+def _lf_bytes(path: Path) -> int:
+    return len(path.read_text(encoding="utf-8").replace("\r\n", "\n").encode("utf-8"))
 
 
 def _shipped_markdown_files() -> list[Path]:
@@ -148,8 +152,8 @@ class ProtocolDocs(unittest.TestCase):
                 self.assertGreater(path.stat().st_size, 0, f"Empty reference file: {path}")
 
     def test_skill_md_did_not_grow(self):
-        size = SKILL_MD.stat().st_size
-        self.assertLessEqual(size, SKILL_MAX_BYTES, f"SKILL.md is {size} bytes (limit {SKILL_MAX_BYTES})")
+        size = _lf_bytes(SKILL_MD)
+        self.assertLessEqual(size, SKILL_MAX_LF_BYTES, f"SKILL.md is {size} LF bytes (limit {SKILL_MAX_LF_BYTES})")
 
     def test_both_templates_keep_the_heading(self):
         expected = "## Shared Mailbox (Auto-Listen on Startup)"
@@ -160,21 +164,22 @@ class ProtocolDocs(unittest.TestCase):
 
     def test_the_startup_block_did_not_get_longer(self):
         checks = (
-            ("AGENTS.md", AGENTS_TEMPLATE_MAX_LINES, AGENTS_TEMPLATE_MAX_BYTES),
-            ("CLAUDE.md", CLAUDE_TEMPLATE_MAX_LINES, CLAUDE_TEMPLATE_MAX_BYTES),
+            ("AGENTS.md", AGENTS_TEMPLATE_MAX_LINES, AGENTS_TEMPLATE_MAX_LF_BYTES),
+            ("CLAUDE.md", CLAUDE_TEMPLATE_MAX_LINES, CLAUDE_TEMPLATE_MAX_LF_BYTES),
         )
         for name, max_lines, max_bytes in checks:
             with self.subTest(template=name):
                 path = TEMPLATES_DIR / name
                 text = path.read_text(encoding="utf-8")
                 self.assertLessEqual(len(text.splitlines()), max_lines)
-                self.assertLessEqual(path.stat().st_size, max_bytes)
+                self.assertLessEqual(_lf_bytes(path), max_bytes)
 
     def test_the_templates_name_join_for_a_ram_mailbox(self):
         for name in ("AGENTS.md", "CLAUDE.md"):
             with self.subTest(template=name):
                 text = (TEMPLATES_DIR / name).read_text(encoding="utf-8")
-                self.assertIn("mailcache.py join", text)
+                self.assertIn("mailcache.py join --cache-dir <mailbox> --agent <your-id>", text)
+                self.assertIn("pause/shutdown", text.lower())
 
     def test_no_document_names_a_flag_the_contract_does_not_have(self):
         # Negative control: verify the parser catches an invented flag.
@@ -237,6 +242,12 @@ class InstallerRules(unittest.TestCase):
             lines = path.read_text(encoding="utf-8").splitlines()
             self.assertIn("## Shared Mailbox (Auto-Listen on Startup)", lines)
 
+        # Rerun after an append must be idempotent.
+        rerun = self._run_installer(repo)
+        self.assertEqual(rerun.returncode, 0, rerun.stderr)
+        self.assertIn("AGENTS.md: unchanged", rerun.stdout)
+        self.assertIn("CLAUDE.md: unchanged", rerun.stdout)
+
     def test_the_installer_leaves_a_file_that_has_the_block_unchanged(self):
         repo = self._init_temp_repo()
         first = self._run_installer(repo)
@@ -252,6 +263,26 @@ class InstallerRules(unittest.TestCase):
         self.assertIn("CLAUDE.md: unchanged", second.stdout)
         self.assertEqual((repo / "AGENTS.md").read_text(encoding="utf-8"), agents_before)
         self.assertEqual((repo / "CLAUDE.md").read_text(encoding="utf-8"), claude_before)
+
+    def test_the_installer_handles_bom_crlf_inline_code_and_unclosed_fence(self):
+        cases = (
+            ("utf8_bom_heading_line1", "\ufeff## Shared Mailbox (Auto-Listen on Startup)\n\nAlready here.\n", "unchanged"),
+            ("crlf_heading", "# Notes\r\n\r\n## Shared Mailbox (Auto-Listen on Startup)\r\n\r\nBody.\r\n", "unchanged"),
+            ("inline_triple_backtick_before_heading", "```code``` inline\n\n## Shared Mailbox (Auto-Listen on Startup)\n", "unchanged"),
+            ("unclosed_fence_before_heading", "# Doc\n\n```text\nunclosed\n\n## Shared Mailbox (Auto-Listen on Startup)\n", "unchanged"),
+            ("four_space_indented_heading", "# Doc\n\n    ## Shared Mailbox (Auto-Listen on Startup)\n", "appended"),
+        )
+        for label, content, expected_status in cases:
+            with self.subTest(case=label):
+                repo = self._init_temp_repo()
+                target = repo / "CLAUDE.md"
+                target.write_bytes(content.encode("utf-8"))
+                first = self._run_installer(repo)
+                self.assertEqual(first.returncode, 0, first.stderr)
+                self.assertIn(f"CLAUDE.md: {expected_status}", first.stdout)
+                second = self._run_installer(repo)
+                self.assertEqual(second.returncode, 0, second.stderr)
+                self.assertIn("CLAUDE.md: unchanged", second.stdout)
 
     def test_the_installer_ignores_heading_inside_fenced_code_and_ships_all_references(self):
         repo = self._init_temp_repo()

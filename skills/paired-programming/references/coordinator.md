@@ -13,7 +13,7 @@ Parallel work starts from a `contract` message drafted by the human owner or the
 Working under a contract:
 
 - **Edit only your owned paths.** Unowned paths stay untouched. Keep speculative or pre-ACK experiments isolated inside your own gitignored `evidence/<attempt>/` directory until activated.
-- **Scoped ACKs for amendments.** Initial contracts require acknowledgement from every named agent (unless the contract explicitly waives reply). Later amendments or single-lane reservations require ACKs **only from the parties affected** (plus the coordinator). Requiring full-team ACKs on small single-lane updates stalls everyone.
+- **Scoped ACKs for amendments.** Initial contracts require acknowledgement from every named agent. Later amendments or single-lane reservations require ACKs **only from the parties affected** (plus the coordinator). Requiring full-team ACKs on small single-lane updates stalls everyone.
 - **Simultaneous contracts:** If two contracts are posted at the same time, the earlier filename/ID stands and the later author revises.
 
 ## Scaling past two agents (3–8+ agents)

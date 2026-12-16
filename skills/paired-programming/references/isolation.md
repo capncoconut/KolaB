@@ -4,7 +4,7 @@
 
 - **One checkout/worktree per agent:** Prefer `git -C <repo> worktree add -b feat/<topic> ../<repo>-<agent> <base>` (or separate checkouts sharing objects with independent indexes). Verify your git index and writable root before editing.
 - **One fresh output directory per attempt:** Put run outputs in fresh gitignored `evidence/<attempt>/` folders — never overwrite a baseline or reuse another agent's in-progress directory as a frozen input.
-- **One shared mailbox path:** Gitignored directories are not copied into new worktrees. Always resolve and use the single primary checkout's `.cache/` (or `<PROJECT>_AGENT_CACHE`); never create a second `.cache/` inside a worktree.
+- **One shared mailbox path:** Gitignored directories are not copied into new worktrees. Always resolve and use the single primary checkout's `.cache/` (or `<PROJECT>_AGENT_CACHE`); never create a second `.cache/` inside a worktree. If you cannot reach it, tell the human owner.
 
 ## If forced to share one working tree
 
