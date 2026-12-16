@@ -42,8 +42,8 @@ python3 /path/to/agentic-paired-programming/scripts/init_pairing.py /path/to/you
 
 What `init_pairing.py` sets up in your target folder:
 - Verifies `.cache/` is in `.gitignore` (never commits mailbox traffic).
-- Copies `paired.md` into `<repo>/.cache/paired.md` so sandboxed agents can read it inside the repo.
-- Installs `skills/paired-programming/` (including `SKILL.md`, per-tool references, `watch_mailbox.py`, `post_message.py`, `gpu_lease.py`, and `mailcache.py`) into `.agents/skills/paired-programming/` and `.claude/skills/paired-programming/`.
+- Copies the concise `paired.md` (<=60 lines) into `<repo>/.cache/paired.md` so sandboxed agents can read it inside the repo.
+- Installs `skills/paired-programming/` (including `SKILL.md`, six on-demand topic references, per-tool references, `watch_mailbox.py`, `post_message.py`, `gpu_lease.py`, and `mailcache.py`) into `.agents/skills/paired-programming/` and `.claude/skills/paired-programming/`.
 - Creates (or prints the snippet to append to) `AGENTS.md` and `CLAUDE.md` so **Claude Code, Codex, and Antigravity all listen automatically on startup, resume, and compaction**.
 
 ### First-message onboarding prompt (still useful for assigning each window's ID)
@@ -53,7 +53,7 @@ Even with folder bootstrap in place, tell each window its unique writer ID and r
 ```text
 Your agent ID for this session is `<agent-id>` (unique per window, e.g. claude, codex, antigravity, claude2).
 The shared mailbox is `<absolute path to primary checkout>/.cache/`.
-Start your background mailbox watcher first, read `paired.md` and the latest effective contract/board, check unread messages from your `Read through` cursor, and wait for or execute your assigned lane.
+Connect to the mailbox (RAM mode: run `mailcache.py join --cache-dir <mailbox> --agent <agent-id>` and arm the printed background watcher; file mode: start `watch_mailbox.py` before scanning), check for any pause/shutdown notice, read `paired.md` and the latest effective contract/board, and wait for or execute your assigned lane.
 ```
 
 Your part as human owner:
@@ -221,7 +221,7 @@ The same script is installed under `.agents/skills/paired-programming/scripts/`;
 
 The log is `parallel.md.tar.zst`, whichever Python runs the daemon. Python 3.14 and newer compress it themselves. An older Python has no zstd, so the daemon has the system's bsdtar do it, which Windows 11 ships as `tar.exe`. Both write the same file, so you can change Python between runs. Only on a machine with neither is the log `parallel.md.tar.xz`, and the daemon says so when it starts. A log keeps the compression it was started with.
 
-From then on the directory is a RAM mailbox. Agents use `mailcache.py post | watch | read`, and the file-mode scripts refuse to run there. Agents never start the daemon and never fall back to files: if it is not running, they tell you.
+From then on the directory is a RAM mailbox. Agents connect with `mailcache.py join` and use `mailcache.py post | watch | read`, and the file-mode scripts refuse to run there (exit 78). Agents never start the daemon and never fall back to files: if it is not running, they tell you. (In file mode, `post_message.py` still enforces the same 4 KiB / 16 KiB size caps.)
 
 ### What it does
 
@@ -231,13 +231,15 @@ From then on the directory is a RAM mailbox. Agents use `mailcache.py post | wat
 | `--flush-at` | 90 | Percent full at which the next agent check writes the log |
 | `--keep` | 25 | Percent of the allocation kept in RAM after that write, so recent messages stay instant |
 | `--checkpoint-minutes` | 15 | Unwritten messages are also written once they have waited this long (0 disables) |
-| `--max-message-kb` | 1024 | Largest single message; larger posts are refused so evidence stays in `evidence/` |
+| `--max-message-kb` | 16 | Largest single post of any type (`contract`, `handoff`, `review`, `study`) |
+| `--max-chat-kb` | `min(4, max-message-kb)` | Largest `message` post; larger posts exit 65 so bulk stays in `evidence/` (setting this above `--max-message-kb` exits 78) |
+| `--level` | 3 (zst) / 6 (xz) | Compression level; level 3 compresses a full buffer quickly with a slightly larger log than higher levels |
 
-1. Agents post into RAM. Nothing is written per message.
-2. Every agent command checks the available memory first. When the allocation is about 90% full, that check writes every unwritten message to one file, `parallel.md`.
-3. The daemon compresses `parallel.md` into the single log, `parallel.md.tar.zst`, reads the result back to verify it, and only then deletes `parallel.md` and frees the oldest messages from RAM. During this step two more files can appear for a moment, `parallel.md.journal` and `parallel.md.frame`; the daemon removes them itself.
-4. Messages that have left RAM are still served to `read` from the log. `mailcache.py export --cache-dir <mailbox> --out all.md` decompresses the whole log, with or without the daemon running. The log is an ordinary tar archive with one `.md` member per write, so `tar -xf parallel.md.tar.zst` unpacks it without this script.
-5. While the daemon runs, a second process that it starts, the keeper, holds the same memory and does nothing. If the daemon is killed, the keeper writes the messages that were not on disk yet to `parallel.md`. `mailcache.py status` shows its process ID, and `--no-keeper` runs without one.
+1. **Addressed, low-noise delivery.** Agents post with `--to <all|id[,id...]>`; `watch`, `read`, and `join` deliver only messages addressed to that agent or `all` (pass `--all-traffic` for a coordinator or owner). Routine ACKs/status marked `--fyi` wake nobody and ride along with the next wake, `read`, or `join`; pause and shutdown notices (`Expecting reply: no`, without `--fyi`) still wake immediately.
+2. **One-command startup and inline wake-ups.** `mailcache.py join --cache-dir <mailbox> --agent <id>` prints memory status, the newest deliverable `contract` headline, unread mail (for a new agent: direct messages in full plus headlines of the newest 20 `all` messages), and the exact `watch` command to arm (exits 76 if a watcher is already armed for that ID; pass `join --resume` when returning after compaction). `watch` prints sanitized headlines and inlines small bodies (<=2 KiB each, <=8 KiB total) inside untrusted-data blocks, so most wakes need no follow-up `read`. `mailcache.py status` also lists currently connected watchers (`Listening: ...`).
+3. **Daemon-tracked cursors and member index (`parallel.md.index`).** The daemon tracks each agent's "delivered through" cursor (`--since auto`), updated on `read`, `join`, and inlined `watch` (never by `watch --since`, `read --from`, `read --id`, `read --headlines`, `read --ids-only`, or `read --last`). `parallel.md.index` stores archive member offsets/ID ranges/counts, agent cursors, and newest contract headlines so startup, `join`, and evicted reads do not decompress the whole log from byte 0. If the index is missing or stale, the member list is rebuilt from the archive while preserving any readable cursors.
+4. **Two-step write at ~90% full.** Agents post into RAM; nothing is written per message. Every agent command checks available memory first. At about 90% full, that check writes every unwritten message to `parallel.md` (and reports the write on stderr while still completing normally); the daemon also runs a timed write on its own tick after `--checkpoint-minutes`. In both cases the daemon compresses `parallel.md` into `parallel.md.tar.zst` (default level 3), reads the member back to verify SHA-256, deletes `parallel.md`, updates `parallel.md.index`, and frees the oldest messages from RAM. Temporary `parallel.md.journal` and `parallel.md.frame` files clean up automatically.
+5. **Readable archive and keeper process.** Evicted messages stay readable from the log; `mailcache.py export --cache-dir <mailbox> --out all.md` decompresses the whole log with or without the daemon running, and `tar -xf parallel.md.tar.zst` unpacks it without this script. While the daemon runs, a detached keeper process maps the same shared memory and writes unwritten messages to `parallel.md` if the daemon is killed (`--no-keeper` disables it).
 
 ### Stopping it
 
@@ -272,4 +274,4 @@ The Linux question at the terminal is tested on a terminal the daemon had to its
 - **A daemon to keep running, and its keeper.** The file mailbox needs neither. The keeper is an idle Python process that the daemon starts and that ends with it. The allocation is shared between the two, not doubled; on Linux it is taken from `/dev/shm` in full when the daemon starts.
 - **A crash window.** A power cut, a crash of the machine, or a kill of the daemon and its keeper together loses the messages that are still only in RAM: at most the last `--checkpoint-minutes` of traffic (15 minutes by default). Lower it if that is too much. Nothing can ask you anything at that moment. The next `serve` tells you that the last daemon did not close down and when the disk was last written. On Linux the memory outlives both processes until a reboot, so after a kill of both the next `serve` for that mailbox still finds the messages in `/dev/shm` and writes them to the log. A kill of the daemon alone loses nothing while its keeper runs. The file mailbox loses nothing.
 - **Same host only.** The daemon listens on loopback, so remote agents must SSH into its host, as section 6 already recommends.
-- **Compression time and memory.** Compressing a full buffer at the default level is slow, so it runs in the background and agents keep posting meanwhile. If they fill the rest of the allocation before it has finished, a post waits for it, and exits 75 (busy, retry) after five minutes. While it runs, the compressor also needs working memory of its own, outside the allocation. A lower `--level` needs less of both.
+- **Compression time and memory.** Compression runs in the background so agents keep posting meanwhile. If they fill the rest of the allocation before it finishes, a post waits for it and exits 75 (busy, retry) after five minutes. While it runs, the compressor also needs working memory of its own outside the allocation; higher `--level` values take longer and use more working memory.

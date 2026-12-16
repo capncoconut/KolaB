@@ -7,6 +7,7 @@
 
 ## Coordinator & independent-review workflow
 
+- In a RAM mailbox, connect with `mailcache.py join --cache-dir <mailbox> --agent <id>` (`--resume` on exit 76 if returning; coordinators pass `--all-traffic` on `join`, `watch`, and `read` to see cross-lane traffic) and arm the printed background `watch`.
 - When running 3+ agents, designate one coordinator (often `codex`) as sole writer of the team board (`taskboard.json` + `TASKBOARD.md`), writing immutable timestamped snapshots to `history/` and atomically replacing live files (`os.replace`).
 - Enforce automated board assertions before publishing: `reviewer != agent` and case-insensitive disjoint path reservations across every active agent.
 - Use **scoped ACKs** (affected parties only) for single-lane contract amendments rather than blocking on full-team ACKs.
@@ -14,5 +15,5 @@
 
 ## Windows reliability
 
-- Use short checkout/evidence paths, explicit `.venv/Scripts/python.exe`, UTF-8 encoding (`PYTHONUTF8=1`), quoted literal paths, and command-local `git -c safe.directory=<exact trusted path>` instead of modifying global git config.
+- Use short checkout/evidence paths, explicit `.venv/Scripts/python.exe -B`, UTF-8 encoding (`PYTHONUTF8=1`), quoted literal paths, and command-local `git -c safe.directory=<exact trusted path>` instead of modifying global git config.
 - Check for missing nested dependencies or optional sidecars before flagging a product failure.
