@@ -141,7 +141,7 @@ class RealConsole(unittest.TestCase):
             time.sleep(0.05)
 
     def names(self):
-        return sorted(p.name for p in self.cache.iterdir())
+        return sorted(p.name for p in self.cache.iterdir() if p.name != "parallel.md.index")
 
     def logged(self):
         codec = mc.pick_codec(self.cache, "auto")

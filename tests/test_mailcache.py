@@ -817,7 +817,7 @@ class DaemonInProcess(unittest.TestCase):
         return daemon
 
     def names(self):
-        return sorted(p.name for p in self.dir.iterdir())
+        return sorted(p.name for p in self.dir.iterdir() if p.name != "parallel.md.index")
 
     def log_name(self):
         return "parallel.md.tar." + _codec_class().name
@@ -1611,7 +1611,7 @@ class WhatAKilledDaemonLeftInMemory(unittest.TestCase):
         return mc.recover_memory(self.log(), daemon.memory.name, daemon.store.capacity)
 
     def names(self):
-        return sorted(p.name for p in self.dir.iterdir())
+        return sorted(p.name for p in self.dir.iterdir() if p.name != "parallel.md.index")
 
     def everything(self):
         log = self.log()
