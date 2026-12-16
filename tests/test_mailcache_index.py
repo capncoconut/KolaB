@@ -186,6 +186,8 @@ class MemberIndexInProcess(delivery.InProcess):
         index_path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
         d3 = self.daemon(capacity=128 * KB, max_message=16 * KB, keep=0.05)
         self.assertEqual(d3.cursors.get("b"), extra_id)
+        on_disk = json.loads(index_path.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["cursors"].get("b"), extra_id)
 
     def test_with_the_index_deleted_messages_repeat_and_none_is_skipped(self):
         d, groups = self._build_multi_member_archive(n_members=2, msgs_per_member=2)
@@ -262,6 +264,21 @@ class MemberIndexInProcess(delivery.InProcess):
             mode = stat.S_IMODE(index_path.stat().st_mode)
             self.assertEqual(mode, 0o600)
 
+    def test_after_window_close_and_restart_the_index_is_beside_the_log_and_parses(self):
+        d = self.daemon(capacity=64 * KB, max_message=16 * KB)
+        mid = self.send(d, "a", to="b", subject="before-close", body="saved")
+        d.window_closed()
+        self.assertTrue((self.dir / mc.LOG_NAME).is_file())
+        # Simulate `mailcache.py closed` compressing parallel.md without the daemon.
+        mc.LogFile(self.dir, d.log.codec, d.log.level).compress_pending()
+        d2 = self.daemon(capacity=64 * KB, max_message=16 * KB)
+        index_path = self.dir / mc.INDEX_NAME
+        self.assertTrue(index_path.is_file())
+        idx = json.loads(index_path.read_text(encoding="utf-8"))
+        self.assertEqual(idx["archive_size"], d2.log.archive_size())
+        self.assertEqual(len(idx["members"]), 1)
+        self.assertEqual(idx["members"][0]["last_id"], mid)
+
 
 class IndexProcessTests(harness.DaemonCase):
     serve_args = ("--capacity-mb", "1", "--max-message-kb", "16", "--max-chat-kb", "4", "--checkpoint-minutes", "0")
@@ -278,6 +295,11 @@ class IndexProcessTests(harness.DaemonCase):
         st = self.cli("stop", "--user-confirmed")
         self.assertEqual(st.returncode, 0, st.stderr)
         self.daemon.wait(30)
+        # After stop, parallel.md.index sits beside the log and parses cleanly.
+        idx = json.loads((self.cache / mc.INDEX_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(idx["archive_size"], (self.cache / self.log_name()).stat().st_size)
+        self.assertEqual(len(idx["members"]), 1)
+        self.assertEqual(idx["cursors"].get("b"), m1)
         self.daemon = self.start_daemon()
 
         r2 = self.cli("post", "--from", "a", "--to", "b", "--subject", "s2", "--repo-state", "r", "--expecting-reply", "no", "--body", "two")
@@ -312,6 +334,11 @@ class IndexProcessTests(harness.DaemonCase):
             time.sleep(0.1)
 
         self.daemon = self.start_daemon()
+        # After keeper take-over and restart, parallel.md.index sits beside the log and parses cleanly.
+        idx = json.loads((self.cache / mc.INDEX_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(idx["archive_size"], (self.cache / self.log_name()).stat().st_size)
+        self.assertEqual(len(idx["members"]), 1)
+        self.assertEqual(idx["cursors"].get("b"), m1)
         r2 = self.cli("post", "--from", "a", "--to", "b", "--subject", "s2", "--repo-state", "r", "--expecting-reply", "no", "--body", "two")
         self.assertEqual(r2.returncode, 0, r2.stderr)
         m2 = r2.stdout.decode("utf-8").strip()
@@ -320,6 +347,25 @@ class IndexProcessTests(harness.DaemonCase):
         out2 = rd2.stdout.decode("utf-8")
         self.assertNotIn(m1, out2)
         self.assertIn(m2, out2)
+
+    def test_an_unused_daemon_leaves_no_index(self):
+        # A mailbox served once with no messages must stay usable in file mode.
+        self.assertEqual(self.cli("read", "--agent", "b", "--since", "auto").returncode, 1)
+        st = self.cli("stop", "--user-confirmed")
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.daemon.wait(30)
+        self.assertEqual(list(self.cache.iterdir()), [])
+        post = subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPTS / "post_message.py"),
+                "--cache-dir", str(self.cache), "--from", "codex", "--to", "all",
+                "--subject", "file-mode-ok", "--repo-state", "r", "--read-through", "none",
+                "--expecting-reply", "no", "--body", "hello", "--skip-gitignore-check",
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertEqual(post.returncode, 0, post.stderr)
 
 
 class FileModeIndexMarker(unittest.TestCase):

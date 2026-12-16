@@ -1835,8 +1835,9 @@ class Daemon:
         archive_size = self.log.archive_size()
         parsed, valid_members, indexed_size, members, contracts, saved_cursors, saved_seen = self._read_index_file(archive_size)
         self._loaded_cursors = saved_cursors
+        self.cursors = dict(self._load_cursors())
         self.seen.update(saved_seen)
-        self.seen.update(saved_cursors.keys())
+        self.seen.update(self.cursors.keys())
         if valid_members and indexed_size == archive_size:
             self._index_members = members
             self._index_archive_size = archive_size
@@ -1897,7 +1898,6 @@ class Daemon:
         self.store.evicted_last_id = evicted_last
         self.store.observe_id(last_id)
         self.verified_size = archive_size
-        self.cursors = dict(self._load_cursors())
 
     # -- what outlives the daemon besides the log ---------------------------------
     #
