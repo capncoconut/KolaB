@@ -1,6 +1,6 @@
 # RAM Mailbox Reference (`mailcache.py`)
 
-In a RAM mailbox, a daemon started by the human owner holds messages in a fixed memory allocation (100 MiB by default) and persists them into a single append-only compressed log on disk.
+In KolaB's default RAM mailbox, a daemon started by the human owner holds messages in a fixed memory allocation (100 MiB by default) and persists them into a single append-only compressed log on disk.
 
 ## Mode detection and daemon lifecycle
 

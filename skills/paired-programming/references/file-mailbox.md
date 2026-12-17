@@ -1,6 +1,6 @@
 # File Mailbox Reference (`post_message.py` and `watch_mailbox.py`)
 
-Use these rules when `<mailbox>` does **not** contain `mailcache.json` or `parallel.md*` (a RAM mailbox refuses file-mode scripts with exit 78).
+Use these rules in the optional zero-daemon file mailbox — when `<mailbox>` does **not** contain `mailcache.json` or `parallel.md*` (a RAM mailbox refuses file-mode scripts with exit 78).
 
 ## Filenames and UTC clock
 

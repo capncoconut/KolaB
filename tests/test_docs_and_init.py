@@ -302,6 +302,15 @@ class InstallerRules(unittest.TestCase):
             installed = {p.name for p in (skill_root / "references").glob("*.md")}
             self.assertEqual(installed, expected_refs)
 
+    def test_the_installer_presents_the_ram_mailbox_as_default(self):
+        repo = self._init_temp_repo()
+        res = self._run_installer(repo)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("mailcache.py", res.stdout)
+        self.assertIn("serve --cache-dir", res.stdout)
+        self.assertNotIn("Optional RAM mailbox", res.stdout)
+        self.assertIn("optional zero-daemon file mailbox", res.stdout.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
